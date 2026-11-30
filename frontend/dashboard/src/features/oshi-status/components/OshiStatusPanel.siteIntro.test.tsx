@@ -1,8 +1,7 @@
 /** Home's site identity in the status column: the page heading (HomeSiteHeading: the site's name as the page's <h1>) is the column's first block
- * at every width, above the creator header, whose creator name is a heading one level below. The "About OshiYobi" feature list closes the
- * column on tablet/phone, where Latest Activity is a fixed 6-row preview and the page itself scrolls; it is not on desktop, where Latest
- * Activity pages on through the whole feed inside the column's own scroll box (so nothing after it could be reached). The API never answers
- * here: none of it may depend on API data. */
+ * at every width, above the creator header, whose creator name is a heading one level below. The column carries no explanatory text: no site
+ * description under the heading and no "About OshiYobi" feature list, at any width or in any language. The API never answers here: none of it
+ * may depend on API data. */
 import { render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { OshiStatusPanel } from "./OshiStatusPanel"
@@ -35,13 +34,19 @@ function renderPanel(width: number) {
   render(<OshiStatusPanel creatorId="ch_aizawa_ema" status={{ kind: "offline" }} feed={feed()} now={now} onSelectVideo={vi.fn()} nowPlayingTitle={null} />)
 }
 
-/** The status column's direct children, as "intro" / "recent" / "other", in order. */
+/** The status column's direct children, as "recent" / "other", in order. */
 function columnOrder(): string[] {
   const body = document.querySelector(".oshi-status__body")
-  return [...(body?.children ?? [])].map((el) =>
-    el.classList.contains("home-site-intro") ? "intro" : el.classList.contains("oshi-status__section--recent") ? "recent" : "other",
-  )
+  return [...(body?.children ?? [])].map((el) => (el.classList.contains("oshi-status__section--recent") ? "recent" : "other"))
 }
+
+/** A phrase of each removed text, per language: the site description and the feature list. */
+const REMOVED = {
+  en: ["brings livestreams, new videos", "About OshiYobi", "Live Status: open it", "upcoming and ongoing streams", "Video list:", "choose your Oshi"],
+  "zh-TW": ["整理在同一個地方", "關於 OshiYobi", "用右下角的按鈕打開", "按日期列出", "影片清單：", "選擇你的推し"],
+  // "OshiYobi について" (the removed ja heading) also begins the kept About link, so it is not listed.
+  ja: ["ひとつにまとめて確認", "右下のボタンで開き", "日ごとに表示します", "動画リスト：", "推しの選択や"],
+} as const
 
 beforeEach(() => {
   vi.mocked(fetchOshiStatus).mockReset()
@@ -68,16 +73,21 @@ describe("site identity in the status column", () => {
     expect(screen.getByRole("heading", { level: 2, name: "藍沢エマ" })).toHaveClass("oshi-status__creator-name")
   })
 
-  it("desktop: no feature list in the column (the heading already describes the site and links the pages)", () => {
-    renderPanel(1280)
+  it.each([1280, 800, 412])("width %i: Latest Activity is the column's last section, with the page links in the heading only", (width) => {
+    renderPanel(width)
     expect(columnOrder()).toEqual(["other", "other", "other", "recent"])
-    expect(document.querySelector(".home-site-intro")).toBeNull()
+    expect([...document.querySelectorAll(".oshi-status a")].map((a) => a.getAttribute("href"))).toEqual(["/schedule", "/setting", "/about"])
   })
 
-  it.each([800, 412])("width %i: the feature list closes the column after the 6-row preview", (width) => {
+  it.each([
+    ["en", 1280], ["en", 412], ["zh-TW", 1280], ["zh-TW", 412], ["ja", 1280], ["ja", 412],
+  ] as const)("%s at width %i: none of the removed explanatory text is shown", (locale, width) => {
+    window.localStorage.setItem("yobi.locale", locale)
+    resetAllSharedStateForTests()
     renderPanel(width)
-    expect(columnOrder()).toEqual(["other", "other", "other", "recent", "intro"])
-    expect(screen.getByRole("region", { name: "About OshiYobi" }).querySelectorAll("li")).toHaveLength(4)
+    const text = document.querySelector(".oshi-status")!.textContent ?? ""
+    for (const phrase of REMOVED[locale]) expect(text).not.toContain(phrase)
+    expect(screen.queryByRole("list")).toBeNull()
   })
 
   it("no link in the panel points at a creator URL", () => {

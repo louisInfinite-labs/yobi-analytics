@@ -12,7 +12,11 @@ export interface PageSeo {
   /** The page's own path ("/", "/schedule", ...); empty for the not-found page, which has no URL of its own. */
   path: string
   title: string
+  /** The link-preview title (og:title), for a page whose document <title> differs from it; the title itself when absent. */
+  ogTitle?: string
   description: string
+  /** The link-preview description (og:description), for a page whose meta description differs from it; the description itself when absent. */
+  ogDescription?: string
   /** Absolute canonical URL (always on the official host, so the firebaseapp.com copy of the site points back at it); null on not-found. */
   canonicalUrl: string | null
   indexable: boolean
@@ -23,8 +27,12 @@ export const SITE_NAME = "OshiYobi"
 export const SITE_TAGLINE = "推しが呼んでる。"
 export const DEFAULT_OG_IMAGE = `${SITEMAP_ORIGIN}/icons/icon-512.png`
 
+/** The home page's longer sentence, in its link preview (og:description) only: Home shows no explanatory text. */
 const HOME_DESCRIPTION =
   "OshiYobi is a tracking platform for VTuber fans: livestreams, new videos and upcoming-stream schedules from Hololive and VSPO creators in one place, with live and new-video notifications."
+/** The home page's <meta name="description">: short enough (within 160 characters) not to be reported as too long by search engines' SEO checks. */
+const HOME_META_DESCRIPTION =
+  "OshiYobi tracks Hololive and VSPO VTuber livestreams, schedules and new videos, helping fans follow their favorite creators in one place."
 const SCHEDULE_DESCRIPTION = "Upcoming and ongoing livestreams from the Hololive and VSPO creators OshiYobi tracks, laid out by day on one schedule."
 /** The About page's one line, in its meta description and its static body. It is the same sentence as the first line of the English About content
  * (src/content/about/en/about.md), which the running page renders, so the raw HTML and the rendered page state the same facts: the two supported
@@ -44,8 +52,10 @@ const FIXED_PAGES: Record<"/" | "/schedule" | "/about" | "/setting", PageSeo> = 
   "/": {
     kind: "home",
     path: "/",
-    title: `${SITE_NAME} – VTuber live status, schedule & new videos`,
-    description: HOME_DESCRIPTION,
+    title: `${SITE_NAME} – Hololive & VSPO VTuber Live & Schedule`,
+    ogTitle: `${SITE_NAME} – VTuber live status, schedule & new videos`,
+    description: HOME_META_DESCRIPTION,
+    ogDescription: HOME_DESCRIPTION,
     canonicalUrl: canonicalFor("/"),
     indexable: true,
     ogImage: DEFAULT_OG_IMAGE,
@@ -114,18 +124,10 @@ function wrap(inner: string): string {
   return `<main data-seo-static>${inner}</main>`
 }
 
-/** What the home page offers, in its static body: the same features the app's own "About OshiYobi" section describes. Plain text, no data. */
-const HOME_FEATURES = [
-  "Live Status: see who is live or about to go live, and switch the home screen to any creator.",
-  "Live schedule: upcoming and ongoing streams, laid out by day.",
-  "Video list: recent videos and streams by topic, with a count of the new ones you have not watched yet.",
-  "Settings: choose your Oshi and turn on live and new-video notifications.",
-]
-
-/** The home page's static body: the site name, what it is, what it offers and the site links. */
+/** The home page's static body: the site name and the site links only. Home shows no explanatory text, before or after the app loads; what the
+ * site is remains in the page's metadata (description and Open Graph tags). */
 function homeBody(): string {
-  const features = HOME_FEATURES.map((feature) => `<li>${escapeHtml(feature)}</li>`).join("")
-  return wrap(`<h1>${SITE_NAME} – ${SITE_TAGLINE}</h1><p>${escapeHtml(HOME_DESCRIPTION)}</p><ul>${features}</ul>${SITE_NAV}`)
+  return wrap(`<h1>${SITE_NAME} – ${SITE_TAGLINE}</h1>${SITE_NAV}`)
 }
 
 /** The static body of a page that is only a heading, one paragraph and the site links. */
@@ -168,8 +170,8 @@ function headTags(seo: PageSeo): string {
   tags.push(
     `<meta property="og:site_name" content="${SITE_NAME}" />`,
     '<meta property="og:type" content="website" />',
-    `<meta property="og:title" content="${escapeHtml(seo.title)}" />`,
-    `<meta property="og:description" content="${escapeHtml(seo.description)}" />`,
+    `<meta property="og:title" content="${escapeHtml(seo.ogTitle ?? seo.title)}" />`,
+    `<meta property="og:description" content="${escapeHtml(seo.ogDescription ?? seo.description)}" />`,
     `<meta property="og:image" content="${escapeHtml(seo.ogImage)}" />`,
   )
   if (seo.canonicalUrl) tags.push(`<meta property="og:url" content="${escapeHtml(seo.canonicalUrl)}" />`)
