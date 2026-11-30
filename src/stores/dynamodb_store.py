@@ -204,6 +204,52 @@ def upsert_videos(videos: list[Video]) -> None:
         raise VideoMasterError(f"Failed to write to {VIDEO_MASTER_TABLE}: {exc}") from exc
 
 
+def put_video_if_live_state_unchanged(
+    video: Video, *, expected_live_status: str | None, expected_has_actual_start: bool
+) -> bool:
+    """Whole-item put of one livestream that only lands if no other writer touched its live state since the caller read it (F37 data integrity).
+
+    The scheduler write-back replaces the whole item, while the completion lifecycle (`set_video_live_status`) and the start backfill
+    (`set_video_actual_start`) write single attributes with targeted UpdateItems. When one of those lands between the worker's read and its put, an unconditional
+    put silently erases it. This put is conditional on the item still existing, `liveStatus` still being what the caller read (absent when None) and, if the
+    caller read no `actualStartAt`, still having none. A stored start is never guarded: every writer fills it first-write-wins, so it cannot change once set.
+    Costs the same one write unit as the unconditional put it replaces; only a rejected write (rare) adds a re-read in the caller.
+    Returns False when the condition rejects the write; raises VideoMasterError on any other failure.
+    """
+    item = _video_to_item(video)
+    names = {"#videoId": "videoId", "#liveStatus": "liveStatus"}
+    values: dict[str, Any] = {}
+    if expected_live_status is None:
+        condition = "attribute_exists(#videoId) AND attribute_not_exists(#liveStatus)"
+    else:
+        condition = "attribute_exists(#videoId) AND #liveStatus = :liveStatus"
+        values[":liveStatus"] = expected_live_status
+    if not expected_has_actual_start:
+        names["#actualStartAt"] = "actualStartAt"
+        condition += " AND attribute_not_exists(#actualStartAt)"
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    kwargs: dict[str, Any] = {"Item": item, "ConditionExpression": condition, "ExpressionAttributeNames": names}
+    if values:
+        kwargs["ExpressionAttributeValues"] = values
+    try:
+        table.put_item(**kwargs)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise VideoMasterError(f"Failed to write to {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return True
+
+
+def get_video_consistent(video_id: str) -> Video | None:
+    """Like get_video, but a strongly consistent read (one full read unit instead of half): used only to re-read an item after a rejected guarded put."""
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    try:
+        item = table.get_item(Key={"videoId": video_id}, ConsistentRead=True).get("Item")
+    except ClientError as exc:
+        raise VideoMasterError(f"Failed to read {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return _item_to_video(item) if item else None
+
+
 def scan_video_topic_items() -> list[dict[str, Any]]:
     """Scan Video Master for each item's videoId/title/topic only (an ops scan, not a request path)."""
     table = _resource().Table(VIDEO_MASTER_TABLE)

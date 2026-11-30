@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import types
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
@@ -31,6 +32,31 @@ UNCLASSIFIED_OBSERVATION_BUDGET_PER_SHARD = 2500
 # A stream last seen "upcoming"/"live" must be re-observed every day until it reaches "completed", otherwise a
 # finished stream stays hidden from the "archived" Home shelves until its (possibly 15-day) cadence comes around.
 _IN_PROGRESS_LIVE_STATUSES = frozenset({"upcoming", "live"})
+
+# F37 data integrity: the Video Master store methods the scheduler write-back needs to protect a livestream's status and start from a concurrent writer.
+_REQUIRED_CONDITIONAL_WRITE_METHODS = ("put_video_if_live_state_unchanged", "get_video_consistent")
+
+
+class VideoMasterStoreMismatchError(RuntimeError):
+    """The deployed Video Master store module lacks the conditional-write methods this worker's scheduler write-back requires (a partial deployment)."""
+
+
+def require_conditional_write_support(video_master_store) -> None:
+    """Fail explicitly when a deployed store MODULE lacks the guarded-write / consistent-read methods, instead of silently using the unprotected batch put.
+
+    The production handler passes the store module itself (`stores.dynamodb_store`), so a module is the deployed shape; a hand-written test double
+    (a class, an instance, a namespace) legitimately implements only get_video/upsert_videos and keeps the plain batch. A module that is missing a method
+    can only be a mismatched deployment (e.g. a patch zip carrying this worker but an older dynamodb_store.py): without this check the write-back would
+    quietly lose an actualStartAt or completion written between its read and its put. Nothing has been read, fetched or written when this raises.
+    """
+    if video_master_store is None or not isinstance(video_master_store, types.ModuleType):
+        return
+    missing = [name for name in _REQUIRED_CONDITIONAL_WRITE_METHODS if not callable(getattr(video_master_store, name, None))]
+    if missing:
+        raise VideoMasterStoreMismatchError(
+            f"Video Master store {video_master_store.__name__!r} lacks {', '.join(missing)}: refusing the unprotected scheduler write-back. "
+            "Deploy collection/history_worker.py, api/history_worker_handler.py and stores/dynamodb_store.py from the same build."
+        )
 
 
 @dataclass(frozen=True)
@@ -121,6 +147,7 @@ def collect_history_shard(
     completed — never a double application, and never a lost one.
     """
     _validate_shard(shard)
+    require_conditional_write_support(video_master_store)
     entries = manifest_store.read_shard(shard)
     _reject_wrong_shard_entries(entries, shard=shard)
     active_entries = [entry for entry in entries if entry.active]
@@ -147,7 +174,9 @@ def collect_history_shard(
         # shard_exists retry.
         fresh_rows = [row for row in rows if not row.carried_forward]
         requested_count = len(fresh_rows)
-        actual_start_by_video: dict[str, str] = {}
+        # F37: HistoryRow carries no start, but the fresh run saved every newly observed start on this shard's manifest entry before it wrote
+        # the rows (_persist_observed_starts_to_manifest), so a retry recovers it from there with no second YouTube call.
+        actual_start_by_video = {entry.video_id: entry.actual_start_at for entry in active_entries if entry.actual_start_at}
     else:
         due_ids = set(
             select_due_video_ids(
@@ -180,16 +209,17 @@ def collect_history_shard(
             for video in videos
         ]
         actual_start_by_video = _actual_starts_from_observations(videos)
+        _persist_observed_starts_to_manifest(manifest_store, shard=shard, active_entries=active_entries, videos=videos, starts=actual_start_by_video)
         rows = sorted(fresh_rows + carried_rows, key=lambda row: row.video_id)
         history_key = history_store.write_daily_shard(collection_date, shard, rows)
         requested_count = len(ids_to_fetch)
 
     if video_master_store is not None:
-        scheduler_updates = _build_scheduler_updates(
+        baselines = _build_scheduler_baselines(
             fresh_rows, video_master_store=video_master_store, actual_start_by_video=actual_start_by_video
         )
+        scheduler_updates = _write_scheduler_updates(baselines, video_master_store=video_master_store)
         if scheduler_updates:
-            video_master_store.upsert_videos(scheduler_updates)
             _patch_manifest_activity_states(manifest_store, shard=shard, updates=scheduler_updates)
     return ShardCollectionResult(
         collection_date=collection_date,
@@ -400,7 +430,22 @@ def _build_scheduler_updates(
     video_master_store: VideoMasterStore,
     actual_start_by_video: dict[str, str] | None = None,
 ) -> list[Video]:
-    """Classify each successfully-observed row's statistics (Roadmap 1.5) and merge the
+    """The scheduler updates alone (see _build_scheduler_baselines, which also returns the Video Master row each one was built from)."""
+    return [
+        update
+        for _existing, update in _build_scheduler_baselines(rows, video_master_store=video_master_store, actual_start_by_video=actual_start_by_video)
+    ]
+
+
+def _build_scheduler_baselines(
+    rows: list[HistoryRow],
+    *,
+    video_master_store: VideoMasterStore,
+    actual_start_by_video: dict[str, str] | None = None,
+) -> list[tuple[Video, Video]]:
+    """(existing Video Master row, update built from it) per applied row: the pair a conditional write needs to know what the update was based on.
+
+    Classify each successfully-observed row's statistics (Roadmap 1.5) and merge the
     result onto its authoritative existing Video Master row — idempotently, so calling
     this twice for the exact same persisted `rows` (a shard_exists retry recovering from
     an invocation that was interrupted between write_daily_shard and this write-back)
@@ -454,7 +499,7 @@ def _build_scheduler_updates(
     source for, and inventing one would risk overwriting a real future
     record with placeholder data.
     """
-    updates = []
+    updates: list[tuple[Video, Video]] = []
     for row in rows:
         existing = video_master_store.get_video(row.video_id)
         if existing is None:
@@ -502,30 +547,147 @@ def _build_scheduler_updates(
         actual_start_at = existing.actual_start_at
         if actual_start_at is None and resolved_content_type == "live":
             actual_start_at = (actual_start_by_video or {}).get(row.video_id)
-        updates.append(
-            replace(
-                existing,
-                actual_start_at=actual_start_at,
-                activity_state=result.activity_state,
-                last_checked_at=row.observed_at,
-                last_view_count=row.view_count,
-                snapshot_count=result.snapshot_count,
-                quiet_streak=result.quiet_streak,
-                last_classification_reason=result.reason,
-                last_percent_growth_per_day=result.percent_per_day,
-                last_avg_views_per_day=result.avg_views_per_day,
-                # None only for a row read back from a shard written before
-                # this field existed (a shard_exists retry) -- preserve
-                # whatever Video Master already has rather than clobbering a
-                # real, previously-observed classification with an unknown.
-                content_type=observed_content_type if observed_content_type is not None else existing.content_type,
-                # live_status stays coupled to content_type: a row with a known content type owns BOTH,
-                # even a None live_status (a plain upload that used to be an upcoming/live stream must
-                # not keep the stale status and fall out of the "archived" scope).
-                live_status=observed_live_status if observed_content_type is not None else existing.live_status,
-            )
+        update = replace(
+            existing,
+            actual_start_at=actual_start_at,
+            activity_state=result.activity_state,
+            last_checked_at=row.observed_at,
+            last_view_count=row.view_count,
+            snapshot_count=result.snapshot_count,
+            quiet_streak=result.quiet_streak,
+            last_classification_reason=result.reason,
+            last_percent_growth_per_day=result.percent_per_day,
+            last_avg_views_per_day=result.avg_views_per_day,
+            # None only for a row read back from a shard written before
+            # this field existed (a shard_exists retry) -- preserve
+            # whatever Video Master already has rather than clobbering a
+            # real, previously-observed classification with an unknown.
+            content_type=observed_content_type if observed_content_type is not None else existing.content_type,
+            # live_status stays coupled to content_type: a row with a known content type owns BOTH,
+            # even a None live_status (a plain upload that used to be an upcoming/live stream must
+            # not keep the stale status and fall out of the "archived" scope).
+            live_status=observed_live_status if observed_content_type is not None else existing.live_status,
         )
+        updates.append((existing, update))
     return updates
+
+
+# A rejected guarded put means another writer changed the livestream's live state after this worker read it. The item is then re-read and the update
+# rebuilt on top of what that writer stored; a second collision in a row is already unusual, so a handful of attempts is generous.
+_GUARDED_PUT_MAX_ATTEMPTS = 3
+
+
+def _live_state_can_still_change(existing: Video, update: Video) -> bool:
+    """Whether another writer (completion lifecycle, start backfill) could still write this livestream's status or start.
+
+    A livestream that is already completed AND has its start has nothing left to receive; everything else (upcoming/live, or finished without a stored
+    start) can, so only those updates take the guarded put. Uploads and Shorts never do.
+    """
+    if existing.content_type != "live" and update.content_type != "live":
+        return False
+    return not (existing.live_status == "completed" and existing.actual_start_at is not None)
+
+
+def _write_scheduler_updates(
+    baselines: list[tuple[Video, Video]], *, video_master_store: VideoMasterStore
+) -> list[Video]:
+    """Write each scheduler update and return the ones that were applied (what the manifest must mirror).
+
+    Updates that no other writer can touch go out in the same one batched put as always. A livestream whose status or start can still be written by
+    the completion lifecycle or the backfill goes through the store's conditional put, so a write that landed between this worker's read and its put
+    is never silently replaced (see _put_livestream_update). A store without that conditional put (a test double implementing only get_video and
+    upsert_videos) keeps the plain batch for everything: behaviour unchanged. No YouTube call is involved at any point.
+    """
+    require_conditional_write_support(video_master_store)
+    guarded_put = getattr(video_master_store, "put_video_if_live_state_unchanged", None)
+    plain: list[Video] = []
+    guarded: list[tuple[Video, Video]] = []
+    for existing, update in baselines:
+        if guarded_put is not None and _live_state_can_still_change(existing, update):
+            guarded.append((existing, update))
+        else:
+            plain.append(update)
+    applied: list[Video] = []
+    if plain:
+        video_master_store.upsert_videos(plain)
+        applied.extend(plain)
+    reread = getattr(video_master_store, "get_video_consistent", None) or video_master_store.get_video
+    for existing, update in guarded:
+        written = _put_livestream_update(existing, update, put=guarded_put, reread=reread)
+        if written is not None:
+            applied.append(written)
+    return applied
+
+
+def _put_livestream_update(existing: Video, update: Video, *, put, reread) -> Video | None:
+    """Conditionally put one livestream update; on a collision keep the other writer's live state and apply everything else.
+
+    `existing` is the row the update was built from. The put only lands if that row's liveStatus (and, when it had none, its absent actualStartAt) is
+    unchanged. If not, the item is re-read (strongly consistent) and the update is rebuilt on top of the stored live state: the stored status wins
+    (it is newer than this run's observation, which was made before the read) and a stored start is kept, while an observed start is still filled in.
+    Returns the video as written, or None when it was left alone (item deleted meanwhile, or the collisions did not settle): last_checked_at then stays
+    old, so the next observation applies it again.
+    """
+    baseline, candidate = existing, update
+    for _ in range(_GUARDED_PUT_MAX_ATTEMPTS):
+        if put(candidate, expected_live_status=baseline.live_status, expected_has_actual_start=baseline.actual_start_at is not None):
+            return candidate
+        fresh = reread(update.video_id)
+        if fresh is None:
+            print(f"Warning: {update.video_id!r} was removed from Video Master during the scheduler-state write; skipping")
+            return None
+        candidate = _on_top_of_stored_live_state(update, fresh)
+        baseline = fresh
+    print(f"Warning: {update.video_id!r} kept changing during the scheduler-state write; left for the next observation")
+    return None
+
+
+def _on_top_of_stored_live_state(update: Video, stored: Video) -> Video:
+    """`update` with the livestream status and start another writer stored in the meantime (a stored start is never replaced)."""
+    if update.content_type != "live" or stored.content_type != "live":
+        return update
+    return replace(update, live_status=stored.live_status, actual_start_at=stored.actual_start_at or update.actual_start_at)
+
+
+def _persist_observed_starts_to_manifest(
+    manifest_store: TrackingManifestStore,
+    *,
+    shard: int,
+    active_entries: list[ManifestEntry],
+    videos: list[dict],
+    starts: dict[str, str],
+) -> None:
+    """Save each newly observed livestream start on its manifest entry BEFORE the history rows are written (F37 retry safety).
+
+    History rows carry no start, so a shard_exists retry (Lambda interrupted after the rows were written, before the Video Master write) could not
+    recover what YouTube reported -- and must not call YouTube again to ask. The manifest entry is the one durable place this shard already owns, and
+    the retry reads the start back from it. Only entries without a start, for a video observed as a livestream, are touched; nothing is written when
+    there is nothing new (so the ordinary day costs no extra S3 write). Best effort: this exists only to make a retry loss-free, so a failure here
+    leaves behaviour exactly as it was before and must never block the shard's own history from being written.
+    """
+    entry_by_video = {entry.video_id: entry for entry in active_entries}
+    live_videos = {video["videoId"] for video in videos if video.get("contentType") == "live"}
+    new_starts = {
+        video_id: start
+        for video_id, start in starts.items()
+        if video_id in live_videos and video_id in entry_by_video and entry_by_video[video_id].actual_start_at is None
+    }
+    if not new_starts:
+        return
+
+    def _apply(entries: list[ManifestEntry]) -> list[ManifestEntry]:
+        """Fill only the missing starts, against whatever the shard holds right now."""
+        return [
+            replace(entry, actual_start_at=new_starts[entry.video_id])
+            if entry.video_id in new_starts and entry.actual_start_at is None
+            else entry
+            for entry in entries
+        ]
+
+    try:
+        patch_shard(manifest_store, shard, _apply)
+    except Exception as exc:  # noqa: BLE001 -- best effort by design, see the docstring
+        print(f"Warning: could not save {len(new_starts)} observed livestream start(s) on manifest shard {shard:02d} ahead of the history write: {exc}")
 
 
 def _patch_manifest_activity_states(

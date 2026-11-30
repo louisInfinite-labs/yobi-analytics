@@ -214,6 +214,7 @@ def _handle_get_creator_video_search(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_get_creator_videos_on_this_day(event: dict[str, Any]) -> dict[str, Any]:
+    """F37 "On this day": a public read like the other creator video routes (no sign-in; it reads one stored ranking result and writes nothing)."""
     return read_api.get_creator_videos_on_this_day(_merged_params(event))
 
 

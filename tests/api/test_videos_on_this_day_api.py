@@ -9,6 +9,7 @@ import pytest
 
 from api import api_handler, read_api
 from api.read_api import ClientError
+from tests import f37_events
 from tracking.creator_master import Creator
 
 REPORT_DATE = "2026-10-27"
@@ -137,6 +138,78 @@ def test_today_the_future_and_in_progress_streams_are_not_memories(monkeypatch):
     assert _ids(_query(10, 28)) == [["lastyear"]]
 
 
+# ----------------------------------------------------------------------------------- F-1: "Previous Years" means earlier CALENDAR years only
+
+
+def _at(now: str, month: int, day: int, **extra) -> dict:
+    """The answer given when the server clock reads `now`."""
+    query = {"creatorId": "emma", "month": str(month), "day": str(day), **extra}
+    return read_api.get_creator_videos_on_this_day(query, now=datetime.fromisoformat(now))
+
+
+@pytest.mark.parametrize("month,day", [(1, 1), (3, 15), (10, 27), (10, 28), (10, 29), (12, 31)])
+def test_no_date_of_the_current_year_is_a_previous_year(monkeypatch, month, day):
+    """Earlier this year, yesterday, today and later this year are all excluded; last year's same date is returned."""
+    date_part = f"{month:02d}-{day:02d}T03:00:00+00:00"
+    _wire(monkeypatch, [
+        _live("live-now", f"2026-{date_part}"), _upload("upload-now", f"2026-{date_part}"),
+        _upload("short-now", f"2026-{date_part}", content_type="short"), _live("live-last", f"2025-{date_part}"),
+    ])
+    result = _query(month, day)
+    assert _ids(result) == [["live-last"]]
+    assert result["total"] == 1 and [year["year"] for year in result["years"]] == [2025]
+
+
+def test_a_date_that_has_only_current_year_videos_is_a_valid_empty_answer(monkeypatch):
+    """Nothing from an earlier year: no year group at all, while the catalog is still described."""
+    _wire(monkeypatch, [_live("earlier-this-year", "2026-03-15T10:00:00+00:00")])
+    result = _query(3, 15)
+    assert result["years"] == [] and result["total"] == 0 and result["truncated"] is False
+    assert result["coverage"]["catalogStart"] == "2026-03-15"
+
+
+@pytest.mark.parametrize("month,day", [(3, 15), (10, 28), (12, 25)])
+def test_every_previous_year_counts_whether_or_not_the_month_day_has_passed_this_year(monkeypatch, month, day):
+    """A previous year's date is returned before, on and after the same month/day of the current year, for every content type."""
+    date_part = f"{month:02d}-{day:02d}T03:00:00+00:00"
+    _wire(monkeypatch, [
+        _live("y2025", f"2025-{date_part}"), _upload("y2024", f"2024-{date_part}"),
+        _upload("y2019", f"2019-{date_part}", content_type="short"),
+    ])
+    assert [year["year"] for year in _query(month, day)["years"]] == [2025, 2024, 2019]
+
+
+def test_the_year_changes_at_midnight_in_the_requested_zone(monkeypatch):
+    """One second before 2027 in Tokyo, 2026 is still the current year; at midnight it becomes a previous year. UTC is nine hours behind."""
+    _wire(monkeypatch, [_live("y2026", "2026-01-01T03:00:00+00:00"), _live("y2025", "2025-01-01T03:00:00+00:00")])
+    assert _ids(_at("2026-12-31T14:59:59+00:00", 1, 1)) == [["y2025"]]
+    assert _ids(_at("2026-12-31T15:00:00+00:00", 1, 1)) == [["y2026"], ["y2025"]]
+    assert _ids(_at("2026-12-31T15:00:00+00:00", 1, 1, timeZone="UTC")) == [["y2025"]]
+    assert _ids(_at("2027-01-01T00:00:00+00:00", 1, 1, timeZone="UTC")) == [["y2026"], ["y2025"]]
+
+
+def test_new_years_eve_is_a_previous_year_from_the_first_second_of_january(monkeypatch):
+    """On Jan 1, last year's Dec 31 is already a previous year although it was only yesterday."""
+    _wire(monkeypatch, [_live("eve", "2026-12-31T03:00:00+00:00")])
+    assert _ids(_at("2026-12-31T14:59:59+00:00", 12, 31)) == []  # still 2026-12-31 in Tokyo: today
+    assert _ids(_at("2026-12-31T15:00:00+00:00", 12, 31)) == [["eve"]]
+
+
+def test_the_video_year_is_its_local_year_in_the_requested_zone(monkeypatch):
+    """15:00 UTC on 2025-12-31 is 2026-01-01 in Tokyo (the current year, excluded) and 2025-12-31 in UTC (a previous year)."""
+    _wire(monkeypatch, [_live("edge", "2025-12-31T15:00:00+00:00")])
+    assert _ids(_query(1, 1)) == []
+    assert _ids(_query(12, 31)) == []
+    assert _ids(_query(12, 31, timeZone="UTC")) == [["edge"]]
+
+
+def test_a_current_leap_day_is_excluded_and_an_earlier_one_is_not(monkeypatch):
+    """In the leap year 2028, Feb 29 2028 is current-year; Feb 29 2024 is a previous year."""
+    _wire(monkeypatch, [_live("leap2028", "2028-02-29T03:00:00+00:00"), _live("leap2024", "2024-02-29T03:00:00+00:00")])
+    assert _ids(_at("2028-03-10T00:00:00+00:00", 2, 29)) == [["leap2024"]]
+    assert _ids(_at("2029-01-01T00:00:00+00:00", 2, 29)) == [["leap2028"], ["leap2024"]]
+
+
 def test_duplicates_are_returned_once(monkeypatch):
     """A repeated videoId is listed once."""
     row = _live("dup", "2024-03-15T10:00:00+00:00")
@@ -171,6 +244,39 @@ def test_coverage_reports_the_catalog_start_in_the_requested_zone(monkeypatch):
     assert _query(1, 1)["coverage"]["catalogStart"] == "2019-07-18"  # 15:30 UTC = 00:30 JST next day
 
 
+@pytest.mark.parametrize("filters", [
+    {}, {"excludeShorts": "true"}, {"contentType": "live"}, {"contentType": "upload"}, {"contentType": "short"}, {"topic": "minecraft"},
+    {"topic": "chatting", "contentType": "live", "excludeShorts": "true"},
+])
+def test_the_catalog_start_does_not_move_with_the_filters(monkeypatch, filters):
+    """F-4: "catalog covers from" describes the creator's catalog, so every view reports the same date."""
+    _wire(monkeypatch, [
+        _upload("short", "2018-01-10T12:00:00+00:00", content_type="short"), _upload("vid", "2019-05-05T12:00:00+00:00"),
+        _live("game", "2023-03-03T12:00:00+00:00", topic="minecraft"),
+    ])
+    result = _query(7, 7, **filters)
+    assert result["total"] == 0 and result["coverage"]["catalogStart"] == "2018-01-10"
+
+
+def test_the_catalog_start_ignores_rows_that_are_not_memories(monkeypatch):
+    """Undated rows and upcoming or live streams never set the date; a catalog with nothing datable has none."""
+    _wire(monkeypatch, [
+        _live("up", "2015-01-01T00:00:00+00:00", status="upcoming"), _live("on", "2016-01-01T00:00:00+00:00", status="live"),
+        _live("nostart", None, published="2017-01-01T00:00:00+00:00"), _live("dated", "2021-06-01T00:00:00+00:00"),
+    ])
+    assert _query(1, 1)["coverage"]["catalogStart"] == "2021-06-01"
+    _wire(monkeypatch, [_live("nostart", None)])
+    assert _query(1, 1)["coverage"]["catalogStart"] is None
+
+
+def test_the_undated_count_still_describes_the_current_view(monkeypatch):
+    """The undated streams counted are the ones the current filters would otherwise show."""
+    _wire(monkeypatch, [_live("a", None, topic="minecraft"), _live("b", None), _upload("c", "2020-01-01T00:00:00+00:00")])
+    assert _query(1, 1)["coverage"]["undatedLivestreams"] == 2
+    assert _query(1, 1, topic="minecraft")["coverage"]["undatedLivestreams"] == 1
+    assert _query(1, 1, contentType="upload")["coverage"]["undatedLivestreams"] == 0
+
+
 def test_bad_input_and_route_registration(monkeypatch):
     """Month/day must form a real date, a bad zone is rejected, and the route is registered."""
     _wire(monkeypatch, [])
@@ -179,4 +285,15 @@ def test_bad_input_and_route_registration(monkeypatch):
             read_api.get_creator_videos_on_this_day({"creatorId": "emma", "month": month, "day": day}, now=NOW)
     with pytest.raises(ClientError):
         _query(3, 15, timeZone="Mars/Base")
-    assert api_handler._ROUTES["GET /creators/{creatorId}/videos/on-this-day"] is api_handler._handle_get_creator_videos_on_this_day
+    assert api_handler._ROUTES[f37_events.ROUTE] is api_handler._handle_get_creator_videos_on_this_day
+
+
+def test_integers_beyond_the_c_int_range_are_client_errors_not_server_errors(monkeypatch):
+    """date() raises OverflowError (not ValueError) for a huge int: month/day must still be rejected as a 400, never surface as an unhandled 500."""
+    _wire(monkeypatch, [])
+    huge = ["99999999999999999999", "-99999999999999999999", "9" * 400]
+    for month, day in [(h, "1") for h in huge] + [("1", h) for h in huge]:
+        with pytest.raises(ClientError):
+            read_api.parse_on_this_day_month_day(month, day)
+        assert api_handler.lambda_handler(f37_events.event("emma", {"month": month, "day": day}), None)["statusCode"] == 400
+    assert read_api.parse_on_this_day_month_day("2", "29") == (2, 29)  # a valid leap day is unaffected

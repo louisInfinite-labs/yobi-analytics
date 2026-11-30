@@ -872,7 +872,7 @@ def parse_on_this_day_month_day(raw_month: Any, raw_day: Any) -> tuple[int, int]
     try:
         month, day = int(raw_month), int(raw_day)
         date(_ON_THIS_DAY_CALENDAR_YEAR, month, day)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an int beyond the C int range (date() raises it, not ValueError)
         raise ClientError(f"month and day must form a real calendar date, got month={raw_month!r} day={raw_day!r}") from None
     return month, day
 
@@ -904,10 +904,11 @@ def _on_this_day_instant(row: dict[str, Any]) -> tuple[datetime | None, str | No
 def get_creator_videos_on_this_day(query: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
     """`GET /creators/{creatorId}/videos/on-this-day?month=M&day=D[&timeZone=][&topic=][&contentType=][&excludeShorts=]` (F37).
 
-    One creator's videos whose local date (default Asia/Tokyo, the cache's canonical zone) is month/day in an EARLIER local date than
-    today, grouped by year, newest year first, from the same persisted per-creator catalog every Home endpoint reads (one S3 read,
-    all years in one response -- no paging). Upcoming and currently live streams are never returned. Filters mean what they mean on
-    /videos/recent. Rows that cannot be dated honestly are counted in `coverage`, never placed by a guessed date.
+    One creator's videos whose local date (default Asia/Tokyo, the cache's canonical zone) is month/day in an EARLIER CALENDAR YEAR
+    than the current one in that zone (this year's dates never count, even past ones), grouped by year, newest year first, from the
+    same persisted per-creator catalog every Home endpoint reads (one S3 read, all years in one response -- no paging). Upcoming and
+    currently live streams are never returned. Filters mean what they mean on /videos/recent. Rows that cannot be dated honestly are
+    counted in `coverage`, never placed by a guessed date.
     """
     creator_id = parse_creator_id(query.get("creatorId"))
     month, day = parse_on_this_day_month_day(query.get("month"), query.get("day"))
@@ -917,7 +918,7 @@ def get_creator_videos_on_this_day(query: dict[str, Any], *, now: datetime | Non
     content_type = parse_video_ranking_content_type(query.get("contentType"))
     exclude_shorts = parse_exclude_shorts(query.get("excludeShorts"))
     moment = now or datetime.now(timezone.utc)
-    today_local = moment.astimezone(zone).date()
+    current_year = moment.astimezone(zone).year
 
     if _find_creator(creator_id) is None:
         raise ClientError(f"No creator found for creatorId {creator_id!r}")
@@ -930,18 +931,19 @@ def get_creator_videos_on_this_day(query: dict[str, Any], *, now: datetime | Non
     if result is None:
         _raise_no_result(creator_id, f"On-this-day videos for creatorId={creator_id!r} are not yet computed")
 
-    rows = [row for row in result["videos"] if row.get("creatorId") == creator_id]
+    # Upcoming / currently live streams are not memories (a stream has no completed date yet).
+    rows = [row for row in result["videos"] if row.get("creatorId") == creator_id and row.get("liveStatus") not in ("upcoming", "live")]
+    # What the catalog covers belongs to the creator's catalog, not to the current view: read it before the filters narrow the rows.
+    instants = (instant for instant, _ in map(_on_this_day_instant, rows) if instant is not None)
+    catalog_start = min((instant.astimezone(zone).date() for instant in instants), default=None)
     if topic != VIDEO_RANKING_TOPIC_ALL:
         rows = [row for row in rows if row.get("topic") == topic]
     if content_type != VIDEO_RANKING_CONTENT_TYPE_ALL:
         rows = [row for row in rows if row.get("contentType") == content_type]
     if exclude_shorts:
         rows = [row for row in rows if row.get("contentType") != VIDEO_RANKING_CONTENT_TYPE_SHORT]
-    # Upcoming / currently live streams are not memories (a stream has no completed date yet).
-    rows = [row for row in rows if row.get("liveStatus") not in ("upcoming", "live")]
 
     undated = {"undatedLivestream": 0, "undatedUpload": 0, "unclassified": 0}
-    catalog_start: date | None = None
     seen: set[str] = set()
     matches: list[tuple[datetime, str, dict[str, Any]]] = []
     for row in sorted(rows, key=lambda r: r["videoId"]):
@@ -953,9 +955,7 @@ def get_creator_videos_on_this_day(query: dict[str, Any], *, now: datetime | Non
             undated[kind] += 1
             continue
         local = instant.astimezone(zone).date()
-        if catalog_start is None or local < catalog_start:
-            catalog_start = local
-        if (local.month, local.day) == (month, day) and local < today_local:
+        if (local.month, local.day) == (month, day) and local.year < current_year:
             matches.append((instant, kind, row))
     matches.sort(key=lambda item: (item[0], item[2]["videoId"]), reverse=True)
     truncated = len(matches) > ON_THIS_DAY_MAX_ROWS

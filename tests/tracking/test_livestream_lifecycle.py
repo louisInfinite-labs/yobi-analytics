@@ -28,8 +28,19 @@ T0 = datetime(2026, 10, 15, 13, 0, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture
-def dynamo(aws_credentials):
-    """Moto-backed YobiVideoMaster + YobiRemoteConfig, production-shaped (same schema as their own dedicated test files)."""
+def dynamo(aws_credentials, monkeypatch):
+    """Moto-backed YobiVideoMaster + YobiRemoteConfig, production-shaped (same schema as their own dedicated test files).
+
+    The completion cycle probes YouTube for candidate streams: by default that probe is a stub that fails the way an unreachable API does (the cycle
+    then concludes nothing, exactly as it did when the call could not be made), and no API key is ever resolved. The `world` fixture and tests that
+    need real probe answers patch collection.youtube_client.get_archive_probe themselves, which wins over this default."""
+
+    def _youtube_unavailable(youtube, video_ids):
+        """The default probe: YouTube is not reachable from a test."""
+        raise RuntimeError("YouTube is not available in this test")
+
+    monkeypatch.setattr("ops.config.get_api_key", lambda: "test-key-never-used")
+    monkeypatch.setattr("collection.youtube_client.get_archive_probe", _youtube_unavailable)
     with mock_aws():
         client = boto3.client("dynamodb", region_name=REGION)
         client.create_table(

@@ -96,6 +96,7 @@ def home(monkeypatch):
     monkeypatch.setattr(pd, "_events_for_date", lambda event_date, moment: list(state["events"]))
     monkeypatch.setattr(pd, "_records_for", _REAL_RECORDS_FOR)
     monkeypatch.setattr("stores.dynamodb_store.get_videos", get_videos)
+    monkeypatch.setattr("stores.premiere_archive_times_store.read_premiere_archive_times", lambda: {})  # the durable Premiere record: none, no table read
     return state
 
 
