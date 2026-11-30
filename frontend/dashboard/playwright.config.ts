@@ -2,6 +2,8 @@ import { defineConfig } from "@playwright/test"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
 import { ANALYTICS_LAUNCH_ARGS } from "./e2e/helpers/automationGuard.mjs"
+import { OFFLINE_BROWSER_ARGS, offlineDevCommand, offlineServerEnv } from "./e2e/helpers/offline.mjs"
+import "./e2e/helpers/offlineNodeGuard.cjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -34,19 +36,19 @@ export default defineConfig({
     {
       command: `"${venvPython}" "${localApiServerScript}" --port 8787 --seed-fixture`,
       url: "http://127.0.0.1:8787/dashboard/chart-catalog",
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: false,
     },
     {
-      command: "npm run dev",
+      command: offlineDevCommand(5173),
       url: "http://localhost:5173",
-      reuseExistingServer: !process.env.CI,
-      env: { VITE_API_BASE_URL: "http://127.0.0.1:8787" },
+      reuseExistingServer: false,
+      env: offlineServerEnv({ VITE_API_BASE_URL: "http://127.0.0.1:8787" }),
     },
   ],
   use: {
     baseURL: "http://localhost:5173",
-    // Process-wide backstop: GA collection hosts are unresolvable in every browser this suite launches (see e2e/helpers/automationGuard.mjs).
-    launchOptions: { args: ANALYTICS_LAUNCH_ARGS },
+    // Offline: the browser reaches only this machine (e2e/helpers/offline.mjs), which also covers the GA collection hosts of e2e/helpers/automationGuard.mjs.
+    launchOptions: { args: [...ANALYTICS_LAUNCH_ARGS, ...OFFLINE_BROWSER_ARGS] },
   },
   projects: [{ name: "chromium", use: { browserName: "chromium" } }],
 })

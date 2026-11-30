@@ -112,7 +112,7 @@ npm run test:smoke
 |---|---|
 | Frontend | A throwaway local Vite dev server on port 5180 (separate from the existing suite's own port 5173) |
 | Backend | `scripts/local_api_server.py --port 8790 --enable-smoke-routes` — the local JSON-storage fixture, widened by exactly 4 hand-verified, AWS-safe routes (see that script's module docstring) |
-| Production AWS reads/writes | None. The 4 S3-backed per-creator routes stay excluded even under `--enable-smoke-routes`; `HOLODEX_SSM_PARAMETER` is unconditionally cleared before this process ever imports the real route handler, so SSM Parameter Store is structurally unreachable |
+| Production AWS reads/writes | None. Everything is offline: the fixture server verifies its isolation or refuses to start (AWS calls always fail, Holodex and YouTube answers are synthetic, the Topic Catalog is the committed snapshot, no `.env`), and the browser, dev server and test runner can reach only this machine (`e2e/helpers/offline.mjs`) |
 | Production-only cases | Skipped, not run — e.g. `api-contract.spec.ts`'s historical-data-unavailable test (`test.skip(!process.env.SMOKE_API_BASE_URL, ...)`), because its route is one of the excluded S3-backed ones |
 | Security-dependent cases | Remain `BLOCKED / PENDING SECURITY MERGE` regardless of mode — nothing in this repo implements them yet (see Scope) |
 
@@ -121,12 +121,13 @@ npm run test:smoke
 ```
 SMOKE_FRONTEND_URL=<production frontend URL>
 SMOKE_API_BASE_URL=<production API URL>
+SMOKE_ALLOW_REAL_TARGET=yes
 npm run test:smoke
 ```
 
 | Property | Behavior |
 |---|---|
-| Both variables required together | `playwright.smoke.config.ts` throws a config-time error if only one is set — there is no way to run with a local frontend against a real backend, or vice versa, by accident |
+| Both variables required together, plus an opt-in | `playwright.smoke.config.ts` throws a config-time error if only one is set, and if both are set without `SMOKE_ALLOW_REAL_TARGET=yes` -- lingering variables cannot turn a local run into a production run |
 | Local fixture servers | Not started at all — `webServer` is `undefined` in this mode |
 | Write operations | None expected or permitted — production smoke mode is read-only. The API-contract spec only uses `request.get(...)`. Page navigation can still make the app itself attempt writes (the Dashboard sends `POST /heartbeat` on mount), so every non-GET request a smoke page makes to the API target is intercepted and stubbed by the test harness and never forwarded (see *Write policy* below) |
 | Production-only historical-data-unavailable case | Now executes for real (the `test.skip` guard above is keyed on exactly this env var) |

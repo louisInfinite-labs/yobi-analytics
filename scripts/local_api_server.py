@@ -9,40 +9,25 @@ every other route answers 404.
 `--enable-smoke-routes` additionally serves a small, hand-picked allowlist of
 routes used by the V1 production-smoke API-contract spec
 (`e2e/smoke/api-contract.spec.ts`, via its own `playwright.smoke.config.ts`):
-`GET /live-streams`, `GET /recent-streams` (retired: answers 410), `GET /topics`,
-`GET /videos/{videoId}/growth`, `GET /about-content` -- each independently
-confirmed to only ever touch the local JSON storage backend, read a
-module-level static constant (no I/O at all), fail closed with a clean 503
-`HOLODEX_UNAVAILABLE` when no Holodex key is configured rather than making
-a real outbound call (the two Holodex-sourced routes), or (GET
-/about-content) read from the committed local content directory instead of
-real S3 -- see the YOBI_ABOUT_CONTENT_DIR note in `main()` below.
+`GET /live-streams`, `GET /recent-streams`, `GET /topics`,
+`GET /videos/{videoId}/growth`, `GET /about-content`.
 
-AWS SSM Parameter Store guarantee for the two Holodex-sourced routes:
-`get_holodex_api_key()` (`src/ops/config.py`, production code, left entirely
-unmodified) checks `HOLODEX_SSM_PARAMETER` first and calls SSM Parameter Store (a
-real AWS call) if it's set -- that env var is a deployed-Lambda convention,
-not a local-dev one (`.env`/`HOLODEX_API_KEY` is), so it would be unusual for
-it to be ambient here, but "unusual" isn't a guarantee. `main()` below
-unconditionally pops `HOLODEX_SSM_PARAMETER` from this process's own
-environment before importing `api_handler`, regardless of what the calling
-shell had set -- so this script can never trigger that SSM call,
-full stop, without touching Holodex's own key-resolution code at all. A
-locally-configured plaintext `HOLODEX_API_KEY` (the intended local-dev path)
-is unaffected and still makes a real (third-party, non-AWS) Holodex call if
-present -- that's expected, not a gap this script needs to prevent.
+ISOLATION (enforced before any application code is imported, and verified before
+the port is opened -- the server refuses to start otherwise):
+- the shared offline guard (scripts/testing/offline_guard.py): inherited AWS,
+  application, API-key and proxy variables are removed, `.env` is never loaded,
+  and nothing but this machine can be reached;
+- every AWS call raises (`AwsDisabled`); the Topic Catalog is the committed
+  snapshot tests/fixtures/topic_catalog_global.json;
+- Holodex and the YouTube classification lookup answer with SYNTHETIC data
+  defined below; no real key exists in this process;
+- the local JSON storage backend over an empty temporary directory, which has no
+  classification write path; GET about content comes from the committed files.
 
-Deliberately NOT included in that allowlist, even though they are real GET
+Deliberately NOT included in the allowlist, even though they are real GET
 routes: `GET /creators/{creatorId}/videos/ranking`, `GET /creators/{creatorId}/videos/recent`,
 `GET /creators/{creatorId}/oshi-status`, and `GET /subscribers/leaderboard`.
-All four go through `S3VideoRankingStore.from_environment_or_default()`
-(`src/stores/video_ranking_store.py`), which -- when `YOBI_HISTORY_BUCKET`
-isn't set, which it never is here -- falls back to the real **production**
-history bucket via a real `boto3.client("s3")`. Serving them locally would
-risk a live read against production S3 using whatever AWS credentials happen
-to be ambient on the machine running this script. If a future task wants to
-exercise those routes locally, it needs its own local/stub S3 wiring first,
-not a widening of this allowlist.
+All four read S3 in production and have no local fixture here.
 
 This flag is opt-in and changes nothing for the existing
 `playwright.config.ts` webServer invocation, which never passes it. Only GET
@@ -69,6 +54,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -87,6 +74,141 @@ SMOKE_SAFE_ROUTE_KEYS = frozenset({
     "GET /videos/{videoId}/growth",
     "GET /about-content",
 })
+
+
+sys.path.insert(0, str(ROOT))
+
+from scripts.testing import offline_guard  # noqa: E402  (standard library only; imports nothing from the application)
+
+TOPIC_CATALOG_FIXTURE = ROOT / "tests" / "fixtures" / "topic_catalog_global.json"
+_PROBING = False
+
+
+class IsolationError(RuntimeError):
+    """The server cannot prove it is isolated, so it must not run."""
+
+
+def fixture_settings() -> dict[str, str]:
+    """The only application settings this process has: local paths and a bucket name that does not exist."""
+    return {
+        "YOBI_ABOUT_CONTENT_DIR": str(ROOT / "src" / "content" / "about"),
+        "YOBI_DATA_DIR": tempfile.mkdtemp(prefix="smoke-fixture-data-"),
+        "YOBI_HISTORY_BUCKET": "offline-fixture-bucket-that-does-not-exist",
+    }
+
+
+def load_topic_catalog() -> list[dict]:
+    """The committed Topic Catalog snapshot."""
+    return json.loads(TOPIC_CATALOG_FIXTURE.read_text(encoding="utf-8"))["items"]
+
+
+def synthetic_holodex_get(path: str, params: dict[str, str] | None = None) -> list[dict]:
+    """A synthetic Holodex /users/live answer: one live and one upcoming stream on two of the requested channels."""
+    from api.holodex_client import HolodexAPIError
+
+    channels = [c for c in (params or {}).get("channels", "").split(",") if c]
+    if path != "/users/live" or len(channels) < 2:
+        raise HolodexAPIError(f"offline fixture: no synthetic answer for {path!r}")
+    now = datetime.now(timezone.utc)
+
+    def stream(number: int, status: str, offset: timedelta) -> dict:
+        start = (now + offset).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        item = {"id": f"offline-{status}", "status": status, "title": f"[synthetic] {status} stream", "start_scheduled": start,
+                "channel": {"id": channels[number], "name": "[synthetic] channel"}}
+        return {**item, "start_actual": start} if status == "live" else item
+
+    return [stream(0, "live", timedelta(hours=-1)), stream(1, "upcoming", timedelta(hours=3))]
+
+
+def synthetic_classifications(video_ids: list[str]) -> dict[str, tuple[str, str]]:
+    """Every unclassified upcoming stream is an ordinary upcoming livestream."""
+    return {video_id: ("live", "upcoming") for video_id in video_ids}
+
+
+def deny_aws(client, operation_name, api_params):
+    """Replaces every AWS call."""
+    from botocore.exceptions import BotoCoreError
+
+    class AwsDisabled(BotoCoreError):
+        fmt = "AWS is disabled in the offline fixture server: {operation}"
+
+    operation = f"{client.meta.service_model.service_name}.{operation_name}"
+    if not _PROBING:
+        offline_guard.record(f"aws {operation}")
+    raise AwsDisabled(operation=operation)
+
+
+def load_isolated_application(settings: dict[str, str]):
+    """Isolate the process, then import the real API handler with every outside dependency replaced."""
+    offline_guard.activate()
+    os.environ.update(settings)
+    sys.path.insert(0, str(ROOT / "src"))
+    from botocore.client import BaseClient
+
+    BaseClient._make_api_call = deny_aws
+    from api import api_handler, holodex_client, livestream_classification
+    from tracking import video_topics
+
+    real_holodex_get = holodex_client.holodex_get
+    for module in list(sys.modules.values()):
+        if getattr(module, "holodex_get", None) is real_holodex_get:
+            module.holodex_get = synthetic_holodex_get
+    livestream_classification._fetch_classifications = synthetic_classifications
+    video_topics.set_catalog_loader(load_topic_catalog)
+    return api_handler
+
+
+def isolation_problems(settings: dict[str, str]) -> list[str]:
+    """Everything that stops this process from being provably isolated (empty when it is)."""
+    global _PROBING
+    problems = offline_guard.environment_problems(allowed=settings)
+    try:
+        offline_guard.self_check()
+    except RuntimeError as exc:
+        problems.append(str(exc))
+
+    import boto3
+    from botocore.client import BaseClient
+    from dotenv import load_dotenv
+
+    from api import livestream_classification, read_api
+    from ops import config
+    from tracking import video_topics
+
+    with tempfile.TemporaryDirectory() as folder:
+        probe = Path(folder) / ".env"
+        probe.write_text("OFFLINE_DOTENV_PROBE=1", encoding="utf-8")
+        load_dotenv(probe)
+        if os.environ.pop("OFFLINE_DOTENV_PROBE", None) is not None:
+            problems.append(".env files can still be loaded")
+    if BaseClient._make_api_call is not deny_aws:
+        problems.append("AWS calls are not denied")
+    else:
+        _PROBING = True
+        try:
+            boto3.client("dynamodb").list_tables()
+            problems.append("an AWS call succeeded")
+        except Exception as exc:  # noqa: BLE001 -- anything but the denial is a failure
+            if "AWS is disabled" not in str(exc):
+                problems.append(f"an AWS call was not denied by this server ({type(exc).__name__})")
+        finally:
+            _PROBING = False
+    for name, module in list(sys.modules.items()):
+        if getattr(module, "holodex_get", synthetic_holodex_get) is not synthetic_holodex_get:
+            problems.append(f"{name} can still call Holodex")
+    if livestream_classification._fetch_classifications is not synthetic_classifications:
+        problems.append("the YouTube classification lookup is not synthetic")
+    if video_topics._loader is not load_topic_catalog:
+        problems.append("the Topic Catalog would be read from DynamoDB")
+    for label, getter, missing in (("Holodex", config.get_holodex_api_key, config.MissingHolodexApiKeyError), ("YouTube", config.get_api_key, config.MissingAPIKeyError)):
+        try:
+            getter()
+            problems.append(f"a {label} API key is available")
+        except missing:
+            pass
+    if read_api.set_video_classification is not None:
+        problems.append("a Video Master classification write path is active")
+    return problems
 
 
 def _route_patterns(routes: dict) -> list[tuple[str, re.Pattern[str], str]]:
@@ -162,29 +284,20 @@ def main() -> None:
     parser.add_argument("--enable-smoke-routes", action="store_true", help="also serve SMOKE_SAFE_ROUTE_KEYS (see module docstring)")
     args = parser.parse_args()
 
-    os.environ.pop("YOBI_STORAGE_BACKEND", None)  # always the local backend
-    # get_holodex_api_key() (src/ops/config.py) checks this first and, if
-    # set, calls SSM Parameter Store -- a real AWS call. It's a deployed-Lambda
-    # convention this script's own process should never inherit, but
-    # clearing it here (rather than just documenting the assumption) makes
-    # that structurally true regardless of what's ambient in the calling
-    # shell. See this module's own docstring for the full reasoning.
-    os.environ.pop("HOLODEX_SSM_PARAMETER", None)
-    # about_content_api.get_about_content() is S3-backed in production
-    # (yobi-analytics-history bucket, "about/" prefix). Pointing it at the
-    # committed local copy instead -- unconditionally, not just under
-    # --enable-smoke-routes -- means this script can never make a real S3
-    # call for this route even if the allowlist above were ever widened by
-    # mistake. Same defensive posture as the HOLODEX_SSM_PARAMETER pop above.
-    os.environ["YOBI_ABOUT_CONTENT_DIR"] = str(ROOT / "src" / "content" / "about")
-    sys.path.insert(0, str(ROOT / "src"))
-
-    from api import api_handler
+    settings = fixture_settings()
+    try:
+        api_handler = load_isolated_application(settings)
+        problems = isolation_problems(settings)
+        if problems:
+            raise IsolationError("; ".join(problems))
+    except Exception as exc:  # noqa: BLE001 -- no proof of isolation, no server
+        print(f"local API server REFUSING TO START: isolation could not be verified: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(2) from exc
 
     if args.seed_fixture:
         print("--seed-fixture is a no-op: the comparison feature it fed was retired (PR #60)", flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(api_handler, enable_smoke_routes=args.enable_smoke_routes))
-    print(f"local API server on http://127.0.0.1:{args.port} (seeded: {args.seed_fixture}, smoke_routes: {args.enable_smoke_routes})", flush=True)
+    print(f"local API server on http://127.0.0.1:{args.port} (offline, verified; smoke_routes: {args.enable_smoke_routes})", flush=True)
     server.serve_forever()
 
 

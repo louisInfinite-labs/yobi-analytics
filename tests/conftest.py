@@ -3,7 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from tracking import video_topics
+from scripts.testing import offline_guard, outside_simulation
+
+# Underneath the guard, a simulated outside world: even with the guard switched off or broken, no test can send anything or run an outside program.
+outside_simulation.install()
+# Before any application module is imported: no inherited Production setting, no `.env`, no proxy, nothing outside this machine (child processes too).
+offline_guard.activate()
+
+from tracking import video_topics  # noqa: E402
 
 _CATALOG_FIXTURE = Path(__file__).parent / "fixtures" / "topic_catalog_global.json"
 
@@ -89,3 +96,41 @@ def aws_credentials(monkeypatch):
     monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-northeast-1")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# Fail-closed network guard (scripts/testing/offline_guard.py, switched on at the top of this file). No test may reach a non-loopback host (real AWS, YouTube,
+# Holodex, Firebase, ...), directly, through a proxy or from a child process. It is VERIFIED before the first test runs: if a connection to a public address can
+# still be opened the whole run is aborted. Application code often swallows connection errors on purpose, so an attempt would otherwise pass silently: every
+# attempt is recorded and fails the test that made it.
+_BLOCKED_NETWORK_ATTEMPTS: list[str] = offline_guard.ATTEMPTS
+
+
+def _install_network_guard() -> None:
+    """Switch the shared offline guard on (it refuses, and records, every non-loopback target)."""
+    offline_guard.install()
+
+
+def pytest_sessionstart(session):
+    """Install the network guard and prove it works before any test starts; abort the run if a public address could still be reached."""
+    import socket
+
+    _install_network_guard()
+    for probe in (lambda: socket.create_connection(("93.184.216.34", 443), timeout=1), lambda: socket.getaddrinfo("example.com", 443)):
+        try:
+            probe()
+        except OSError:
+            continue
+        pytest.exit("The network guard is not effective (a public address could be reached): refusing to run any test.", returncode=3)
+    _BLOCKED_NETWORK_ATTEMPTS.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_external_network():
+    """Fail the test that attempted a non-loopback connection or lookup, even when the code under test swallowed the error."""
+    _BLOCKED_NETWORK_ATTEMPTS.clear()
+    yield
+    attempts = sorted(set(_BLOCKED_NETWORK_ATTEMPTS))
+    _BLOCKED_NETWORK_ATTEMPTS.clear()
+    if attempts:
+        pytest.fail("This test tried to reach the network (blocked): " + ", ".join(attempts) + ". Stub the dependency in the test.", pytrace=False)
