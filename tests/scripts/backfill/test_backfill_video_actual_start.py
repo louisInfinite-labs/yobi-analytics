@@ -239,6 +239,7 @@ def test_scoped_dry_run_reads_only_the_scoped_creators_through_the_index(monkeyp
                 Video(video_id=f"{creator_id}-2", creator_id=creator_id, title="t", published_at="2026-01-01T00:00:00Z", content_type="live", live_status="completed", actual_start_at="2026-01-01T00:00:00+00:00")]
 
     monkeypatch.setattr(dynamodb_store, "scan_video_actual_start_items", no_scan)
+    monkeypatch.setattr(backfill, "scan_catalog_items", lambda *args, **kwargs: no_scan())
     monkeypatch.setattr(dynamodb_store, "get_videos_by_creator", by_creator)
 
     assert backfill.main(["--creator", "aizawa_ema", "--checkpoint", "no-such-checkpoint.json"]) == 0

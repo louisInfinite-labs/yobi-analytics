@@ -9,13 +9,23 @@ Eligible: Video Master records with contentType "live", liveStatus "completed" a
 keep publishedAt (a Premiere is published at its start); upcoming/live streams are captured by the daily run once they start.
 
 What it does per run (--execute only), bounded by --max-batches:
+0. Manifest reconciliation: a completed livestream whose Video Master item has a start that the tracking manifest lacks (an
+   earlier run stopped before recording or mirroring it) is mirrored first. Video Master is the source of truth.
 1. YouTube videos.list through collection.youtube_client.get_video_statistics (the production parser): 50 ids per request,
    1 quota unit per request, shard by shard.
-2. For each video YouTube returns as a completed livestream WITH an actualStartTime: ONE conditional UpdateItem on Video Master
-   (stores.dynamodb_store.set_video_actual_start): it only sets actualStartAt, only on a livestream that has none. A stored
-   start is never overwritten and an unchanged value is never written.
+2. For each video YouTube returns as a completed livestream WITH a plausible actualStartTime: ONE conditional UpdateItem on Video
+   Master (stores.dynamodb_store.set_video_actual_start): it only sets actualStartAt, only on a livestream that has none. A stored
+   start is never overwritten and an unchanged value is never written. A failed write is counted, leaves that video eligible and
+   does not lose the writes that succeeded.
 3. The tracking manifest shard is patched once per shard (S3 conditional read-modify-write) so the ranking reducer sees the
-   value; a crash between 2 and 3 is repaired from the checkpoint's `manifestPending` on the next run.
+   value; a crash between 2 and 3 is repaired from the checkpoint's `manifestPending`, and by step 0, on the next run.
+
+Capacity: Video Master is capped at 100 write / 200 read request units per second and is shared with the production jobs, so
+writes are paced (--max-writes-per-second, default 20; each write also costs one unit on the creatorId index) and the planning
+scan is paced (--max-read-units-per-second, default 50).
+
+Rollback: every write is first recorded in the ledger file (--ledger) and then marked written / rejected / failed;
+scripts/backfill/rollback_video_actual_start.py removes exactly the recorded values.
 
 Videos YouTube does not return (deleted/private), returns without a usable start, or no longer reports as a completed livestream
 are NEVER given a guessed date: they are recorded in the checkpoint's `settled` map and reported, and are not requested again
@@ -25,7 +35,8 @@ Scope: --organization / --creator limit planning and writes to those creators an
 full-table scan); without a scope the whole table is scanned once. --probe-only asks YouTube (spends quota) but writes nothing, to measure recoverability first.
 
 Safety: dry run by default (no YouTube client, no API key, no AWS write; with --ranking-dir it does not even read AWS);
---execute needs --yes, YOBI_HISTORY_BUCKET and the aws source; idempotent (a re-run plans only what still lacks a start);
+--execute needs --yes, --writers-deployed (the operator confirms the start-preserving writer functions are live: older ones erase
+stored starts), YOBI_HISTORY_BUCKET and the aws source; idempotent (a re-run plans only what still lacks a start);
 resumable (checkpoint file); quota exhaustion or too many consecutive failures stop the run after persisting what was fetched.
 No recurring scheduler.
 
@@ -39,9 +50,12 @@ import json
 import math
 import os
 import sys
+import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -64,12 +78,22 @@ VIDEOS_LIST_QUOTA_UNITS = 1
 DEFAULT_MAX_BATCHES = 200
 WRITE_WORKERS = 8
 _MAX_CONSECUTIVE_BATCH_FAILURES = 5
-# PAY_PER_REQUEST: an UpdateItem on a Video Master item (well under 1 KB) bills 1 write request unit. Assumed, not measured.
+# PAY_PER_REQUEST: an UpdateItem on a Video Master item (well under 1 KB) bills 1 write request unit on the table, and 1 more on
+# the creatorId index (it projects every attribute). Assumed from DynamoDB's billing rules, not measured.
 WRITE_UNITS_PER_UPDATE = 1
+INDEX_WRITE_UNITS_PER_UPDATE = 1
+# The table's own limit is 100 write / 200 read units per second, shared with the collector, history worker and lifecycle jobs.
+DEFAULT_MAX_WRITES_PER_SECOND = 20.0
+DEFAULT_MAX_READ_UNITS_PER_SECOND = 50.0
+SCAN_PAGE_ITEMS = 200
+# A start outside these bounds is a broken answer, not history: nothing was streamed on YouTube before it existed or in the future.
+EARLIEST_PLAUSIBLE_START = datetime(2005, 2, 14, tzinfo=timezone.utc)
+FUTURE_TOLERANCE = timedelta(minutes=10)
 
 SETTLED_UNAVAILABLE = "unavailable"
 SETTLED_NO_START = "noStartTime"
 SETTLED_NOT_COMPLETED_LIVE = "notCompletedLivestream"
+SETTLED_IMPLAUSIBLE_START = "implausibleStartTime"
 
 STATUS_COMPLETE = "COMPLETE"
 STATUS_PARTIAL = "PARTIAL (recoverable: fix the cause, then re-run --execute)"
@@ -114,6 +138,90 @@ class Checkpoint:
         os.replace(tmp, self.path)
 
 
+class Pacer:
+    """Spaces units of work out to at most `per_second`, across threads. `clock` and `sleep` are injectable for tests."""
+
+    def __init__(self, per_second: float, *, clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
+        if per_second <= 0:
+            raise ValueError("per_second must be positive")
+        self.per_second, self._clock, self._sleep = per_second, clock, sleep
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self, units: float = 1.0) -> None:
+        """Block until `units` more may be spent."""
+        with self._lock:
+            now = self._clock()
+            start = max(now, self._next)
+            self._next = start + units / self.per_second
+        if start > now:
+            self._sleep(start - now)
+
+
+class Ledger:
+    """Append-only record of what this tool wrote (JSON lines), so exactly those values can be removed again."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def append(self, records: Iterable[dict[str, str]]) -> None:
+        """Add records and force them to disk before returning."""
+        lines = "".join(json.dumps(record, sort_keys=True) + "\n" for record in records)
+        if not lines:
+            return
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(lines)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    @staticmethod
+    def latest(path: Path) -> dict[tuple[str, str], str]:
+        """(videoId, actualStartAt) -> its newest recorded state ("intent", "written", "rejected" or "failed")."""
+        states: dict[tuple[str, str], str] = {}
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                key = (record["videoId"], record["actualStartAt"])
+                state = record["state"]
+            except (ValueError, KeyError, TypeError):
+                raise ValueError(f"ledger line {number} is not a ledger record") from None
+            # A later run's "rejected" must not hide that an earlier run did write this exact value.
+            if states.get(key) != "written":
+                states[key] = state
+        return states
+
+
+def scan_catalog_items(pacer: Pacer, *, page_items: int = SCAN_PAGE_ITEMS, table: Any = None) -> list[dict[str, Any]]:
+    """The planning scan of Video Master (only the planning attributes), paged and paced by the read units each page consumed."""
+    if table is None:
+        from stores import dynamodb_store
+
+        table = dynamodb_store._resource().Table(dynamodb_store.VIDEO_MASTER_TABLE)  # noqa: SLF001 - this repository's own resource cache
+    names = ("videoId", "creatorId", "contentType", "liveStatus", "actualStartAt")
+    kwargs: dict[str, Any] = {
+        "ProjectionExpression": ", ".join(f"#{name}" for name in names),
+        "ExpressionAttributeNames": {f"#{name}": name for name in names},
+        "Limit": page_items,
+        "ReturnConsumedCapacity": "TOTAL",
+    }
+    items: list[dict[str, Any]] = []
+    while True:
+        response = table.scan(**kwargs)
+        items.extend(response.get("Items", []))
+        consumed = float((response.get("ConsumedCapacity") or {}).get("CapacityUnits") or page_items / 8)
+        if "LastEvaluatedKey" not in response:
+            return items
+        pacer.wait(consumed)
+        kwargs["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+
+
+def plausible_start(normalized: str, now: datetime) -> bool:
+    """Whether a normalized start can be a real broadcast start as of `now`."""
+    return EARLIEST_PLAUSIBLE_START <= datetime.fromisoformat(normalized) <= now + FUTURE_TOLERANCE
+
+
 def rows_from_master_items(items: Iterable[dict[str, Any]]) -> list[CatalogRow]:
     """CatalogRows from a Video Master scan (videoId/contentType/liveStatus/actualStartAt)."""
     return [
@@ -148,6 +256,7 @@ def plan_backfill(rows: list[CatalogRow], *, settled: dict[str, str] | None = No
     kinds: Counter[str] = Counter()
     live_by_status: Counter[str] = Counter()
     eligible: list[str] = []
+    listed: set[str] = set()
     eligible_by_year: Counter[str] = Counter()
     already = 0
     for row in rows:
@@ -157,8 +266,9 @@ def plan_backfill(rows: list[CatalogRow], *, settled: dict[str, str] | None = No
             if row.live_status == "completed" and row.actual_start_at:
                 already += 1
         if is_eligible(row):
-            if row.video_id in settled:
+            if row.video_id in settled or row.video_id in listed:
                 continue
+            listed.add(row.video_id)  # a video listed twice (two sample files, a repeated row) is requested and written once
             eligible.append(row.video_id)
             eligible_by_year[row.year or "unknown"] += 1
     eligible.sort()
@@ -179,6 +289,7 @@ def plan_backfill(rows: list[CatalogRow], *, settled: dict[str, str] | None = No
         "youtubeQuotaPercentOfDailyLimit": round(100 * requests * VIDEOS_LIST_QUOTA_UNITS / QUOTA_LIMIT_UNITS, 2),
         "masterWritesPlannedMax": len(eligible),
         "dynamoWriteUnitsPlannedMax": len(eligible) * WRITE_UNITS_PER_UPDATE,
+        "creatorIdIndexWriteUnitsPlannedMax": len(eligible) * INDEX_WRITE_UNITS_PER_UPDATE,
         "manifestShardWritesPlannedMax": min(HISTORY_SHARD_COUNT, len({shard_for_video(v) for v in eligible})),
         "_eligibleIds": eligible,
     }
@@ -206,6 +317,25 @@ def _mirror_to_manifest(manifest_store: Any, shard: int, starts: dict[str, str],
         ]
 
     patch(manifest_store, shard, _apply)
+
+
+def _reconcile_manifest(manifest_store: Any, rows: list[CatalogRow], patch: Callable[..., Any], summary: dict[str, Any]) -> None:
+    """Mirror every start Video Master already holds that its manifest entry lacks; a shard with nothing missing is not rewritten.
+    Skipped for a store that cannot be read (the in-memory test fakes)."""
+    read = getattr(manifest_store, "read_shard_for_patch", None)
+    if read is None:
+        return
+    by_shard: dict[int, dict[str, str]] = {}
+    for row in rows:
+        if row.content_type == "live" and row.actual_start_at:
+            by_shard.setdefault(shard_for_video(row.video_id), {})[row.video_id] = row.actual_start_at
+    for shard, stored in sorted(by_shard.items()):
+        entries, _ = read(shard)
+        missing = {entry.video_id: stored[entry.video_id] for entry in entries if entry.video_id in stored and entry.actual_start_at is None}
+        if missing:
+            _mirror_to_manifest(manifest_store, shard, missing, patch)
+            summary["manifestReconciled"] += len(missing)
+            summary["manifestShardsPatched"] += 1
 
 
 def _flush_pending(manifest_store: Any, checkpoint: Checkpoint, patch: Callable[..., Any], summary: dict[str, Any]) -> None:
@@ -236,6 +366,9 @@ def run_backfill(
     patch: Callable[..., Any] = patch_shard,
     creator_ids: set[str] | None = None,
     probe_only: bool = False,
+    write_pacer: Pacer | None = None,
+    ledger: Ledger | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Plan, and (execute=True) run, the backfill. A dry run touches nothing external; every collaborator is injected for tests.
 
@@ -261,11 +394,24 @@ def run_backfill(
     summary.update(
         youtubeRequests=0, videosReturned=0, startsWritten=0, masterRejected=0, settledUnavailable=0, settledNoStart=0,
         settledNotCompletedLivestream=0, apiFailed=0, unparseable=0, manifestShardsPatched=0, batchesDeferred=0, abortedReason=None,
+        settledImplausibleStart=0, writeFailed=0, manifestReconciled=0,
     )
     if probe_only:
         summary["probeRecoverable"] = 0
     else:
         _flush_pending(manifest_store, checkpoint, patch, summary)
+        _reconcile_manifest(manifest_store, rows, patch, summary)
+    moment = now or datetime.now(timezone.utc)
+
+    def write_one(item: tuple[str, str]) -> str:
+        """One paced conditional write: "written", "rejected" or "failed" (a failure never hides the other writes' results)."""
+        if write_pacer is not None:
+            write_pacer.wait()
+        try:
+            return "written" if write_start(item[0], item[1]) else "rejected"
+        except Exception as exc:  # throttling, a network fault: the video stays eligible for the next run
+            print(f"write failed for {item[0]}: {type(exc).__name__}", file=sys.stderr)
+            return "failed"
 
     by_shard: dict[int, list[str]] = {}
     for video_id in eligible_ids:
@@ -273,6 +419,7 @@ def run_backfill(
     youtube: Any = None
     batches_run = 0
     consecutive_failures = 0
+    failed_write_batches = 0
     stop = False
     for shard in sorted(by_shard):
         ids = by_shard[shard]
@@ -323,19 +470,33 @@ def run_backfill(
                     checkpoint.settled[video_id] = SETTLED_NO_START
                     summary["settledNoStart"] += 1
                     continue
+                if not plausible_start(normalized, moment):
+                    checkpoint.settled[video_id] = SETTLED_IMPLAUSIBLE_START
+                    summary["settledImplausibleStart"] += 1
+                    continue
                 to_write[video_id] = normalized
             if probe_only:
                 summary["probeRecoverable"] += len(to_write)
                 continue
+            if ledger is not None:  # recorded BEFORE the writes: a killed process leaves no write unaccounted for
+                ledger.append({"videoId": v, "actualStartAt": s, "state": "intent"} for v, s in to_write.items())
             with ThreadPoolExecutor(max_workers=WRITE_WORKERS) as pool:
-                outcomes = dict(zip(to_write, pool.map(lambda item: write_start(item[0], item[1]), to_write.items())))
-            for video_id, written in outcomes.items():
-                if written:
+                outcomes = dict(zip(to_write, pool.map(write_one, to_write.items())))
+            if ledger is not None:
+                ledger.append({"videoId": v, "actualStartAt": to_write[v], "state": outcome} for v, outcome in outcomes.items())
+            for video_id, outcome in outcomes.items():
+                if outcome == "written":
                     summary["startsWritten"] += 1
                     checkpoint.manifest_pending[video_id] = to_write[video_id]
                 else:
-                    summary["masterRejected"] += 1
+                    summary["masterRejected" if outcome == "rejected" else "writeFailed"] += 1
             checkpoint.save()
+            all_failed = bool(outcomes) and all(outcome == "failed" for outcome in outcomes.values())
+            failed_write_batches = failed_write_batches + 1 if all_failed else 0
+            if failed_write_batches >= _MAX_CONSECUTIVE_BATCH_FAILURES:
+                summary["abortedReason"] = f"{failed_write_batches} consecutive batches could not be written"
+                stop = True
+                break
         if stop:
             break
         # One manifest patch per shard, after all of its batches.
@@ -351,7 +512,7 @@ def _final_status(summary: dict[str, Any]) -> str:
     """COMPLETE only when nothing was deferred, failed or aborted."""
     if summary.get("abortedReason") and summary.get("youtubeRequests", 0) == 0:
         return STATUS_FAILED
-    clean = not (summary.get("abortedReason") or summary.get("batchesDeferred") or summary.get("apiFailed") or summary.get("unparseable"))
+    clean = not any(summary.get(key) for key in ("abortedReason", "batchesDeferred", "apiFailed", "unparseable", "writeFailed"))
     return STATUS_COMPLETE if clean else STATUS_PARTIAL
 
 
@@ -383,10 +544,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint", default="backfill_video_actual_start.checkpoint.json", help="Resumable checkpoint file.")
     parser.add_argument("--retry-unavailable", action="store_true", help="Request ids a previous run settled as unavailable/no start again.")
     parser.add_argument("--report-file", help="Write the final summary as JSON to this file.")
+    parser.add_argument("--writers-deployed", action="store_true", help="Required with --execute: the start-preserving writer functions are live.")
+    parser.add_argument("--max-writes-per-second", type=float, default=DEFAULT_MAX_WRITES_PER_SECOND, help="Video Master write pace (the table's cap is 100/s, shared).")
+    parser.add_argument("--max-read-units-per-second", type=float, default=DEFAULT_MAX_READ_UNITS_PER_SECOND, help="Pace of the whole-table planning scan (cap 200/s, shared).")
+    parser.add_argument("--ledger", default="backfill_video_actual_start.ledger.jsonl", help="Append-only record of the writes, used by the rollback script.")
     args = parser.parse_args(argv)
 
-    if args.batch_size < 1 or args.max_batches < 1:
-        print("--batch-size and --max-batches must be positive.")
+    if args.batch_size < 1 or args.max_batches < 1 or args.max_writes_per_second <= 0 or args.max_read_units_per_second <= 0:
+        print("--batch-size, --max-batches and the pacing limits must be positive.")
         return 2
     if args.execute and args.ranking_dir:
         print("--execute cannot be combined with --ranking-dir (an offline sample is never a write source); nothing was written.")
@@ -400,6 +565,9 @@ def main(argv: list[str] | None = None) -> int:
     bucket_name = os.environ.get("YOBI_HISTORY_BUCKET")
     if args.execute and not bucket_name:
         print("YOBI_HISTORY_BUCKET is not configured; refusing to write.")
+        return 2
+    if args.execute and not args.writers_deployed:
+        print("Refusing to write without --writers-deployed: older writer functions erase stored starts (nothing was written).")
         return 2
 
     creator_ids: set[str] | None = None
@@ -426,7 +594,7 @@ def main(argv: list[str] | None = None) -> int:
                 for v in dynamodb_store.get_videos_by_creator(creator_id)
             ]
         else:
-            rows = rows_from_master_items(dynamodb_store.scan_video_actual_start_items())
+            rows = rows_from_master_items(scan_catalog_items(Pacer(args.max_read_units_per_second)))
         if args.execute:
             from tracking.tracking_manifest import S3TrackingManifestStore
 
@@ -444,7 +612,10 @@ def main(argv: list[str] | None = None) -> int:
         manifest_store=manifest_store,
         youtube_factory=_real_youtube_factory,
         write_start=write_start,
+        write_pacer=Pacer(args.max_writes_per_second),
+        ledger=Ledger(Path(args.ledger)) if args.execute else None,
     )
+    summary["minutesOfWritingAtThisPace"] = round(summary["masterWritesPlannedMax"] / args.max_writes_per_second / 60, 1)
     _print_summary(summary)
     if args.report_file:
         Path(args.report_file).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")

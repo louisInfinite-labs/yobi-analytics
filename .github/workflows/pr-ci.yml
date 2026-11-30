@@ -36,6 +36,8 @@ jobs:
           echo "Changed files:"; echo "$files"
           backend=false; frontend=false
           echo "$files" | grep -qE '^(src|terraform|tests|scripts)/|^requirements\.txt$|^pytest\.ini$|^\.github/workflows/pr-ci\.yml$' && backend=true
+          # tests/api/test_on_this_day_contract.py reads this app file: a change to it must run the backend tests too.
+          echo "$files" | grep -qE '^frontend/dashboard/src/features/home-room/data/onThisDay\.ts$' && backend=true
           echo "$files" | grep -qE '^frontend/dashboard/|^\.github/workflows/pr-ci\.yml$' && frontend=true
           echo "backend=$backend" >> "$GITHUB_OUTPUT"
           echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
@@ -179,6 +181,8 @@ jobs:
           tests/notifications/test_premiere_reminder.py
           tests/scripts/deploy/test_package_security.py
           tests/api/test_videos_on_this_day_api.py
+          tests/api/test_on_this_day_public_access.py
+          tests/api/test_on_this_day_contract.py
           tests/api/test_actual_start_api_exposure.py
           tests/collection/test_history_worker_actual_start.py
           tests/scripts/backfill/test_backfill_video_actual_start.py
@@ -193,6 +197,18 @@ jobs:
           tests/stores/test_dynamodb_store.py
           tests/collection/test_history_worker_manifest_patch.py
           tests/api/test_provisional_new_video_visibility.py
+          tests/collection/test_history_worker_store_binding.py
+          tests/stores/test_dynamodb_video_guarded_put.py
+          tests/f37_validation/test_actual_start_race.py
+          tests/f37_validation/test_actual_start_recovery.py
+          tests/f37_validation/test_pipeline_end_to_end.py
+          tests/f37_validation/test_backfill_on_moto.py
+          tests/f37_validation/test_backfill_safety_on_moto.py
+          tests/f37_validation/test_on_this_day_params_and_scale.py
+          tests/f37_validation/test_harness_isolation.py
+          tests/f37_validation/test_network_guard_behaviour.py
+          tests/f37_validation/test_rolling_deploy_old_code.py
+          tests/test_offline_guard.py
 
   frontend-focused-tests:
     needs: detect-scope
@@ -231,8 +247,11 @@ jobs:
           src/features/home-room/components/RecentVideosSection.dynamicTopics.test.tsx
           src/features/home-room/components/RecentVideosSection.desktopSearchBackend.test.tsx
           src/features/home-room/components/RecentVideosSection.onThisDay.test.tsx
+          src/features/home-room/components/RecentVideosSection.onThisDayDates.test.tsx
           src/features/home-room/data/onThisDay.test.ts
           src/features/home-room/model/onThisDay.test.ts
+          src/features/home-room/model/onThisDayFeature.test.ts
+          src/features/home-room/components/OnThisDayView.undatedCopy.test.tsx
           src/features/video-search/data/videoSearch.test.ts
           src/features/video-search/hooks/useVideoSearch.test.ts
           src/features/video-search/model/queryNormalization.test.ts
@@ -400,6 +419,7 @@ jobs:
           src/app/navigation/usePageViewTracking.test.tsx
           src/features/oshi/hooks/useSelectedCreator.test.ts
           src/shared/analytics/analytics.test.ts
+          src/test/offlineGuard.test.ts
 
   # The stable required check. Always runs (even when a test group failed or was skipped) and decides from the results:
   # a group whose scope was detected MUST have succeeded; a group whose scope was not detected must have been skipped.
