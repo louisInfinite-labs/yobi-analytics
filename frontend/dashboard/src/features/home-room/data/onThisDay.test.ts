@@ -43,6 +43,23 @@ describe("fetchOnThisDay", () => {
     expect(result.years[0].videos[0]).toEqual({ videoId: "v1", title: "T", topic: "mv", contentType: "live", viewCount: 7, date: "2024-03-15", eventAt: "2024-03-14T16:30:00+00:00", dateKind: "actualStart" })
   })
 
+  it("reads as an anonymous visitor: one GET with no body and no credential of any kind", async () => {
+    window.localStorage.clear()
+    respond(200, { years: [], total: 0, truncated: false, coverage: { catalogStart: null, undatedLivestreams: 0 } })
+
+    await fetchOnThisDay("emma", { month: 3, day: 15 }, FILTERS)
+
+    const calls = vi.mocked(fetch).mock.calls
+    expect(calls).toHaveLength(1)
+    const [url, init] = calls[0]
+    expect(String(url)).toContain("/creators/emma/videos/on-this-day?month=3&day=15")
+    expect(init?.method ?? "GET").toBe("GET")
+    expect(init?.body).toBeUndefined()
+    const headers = [...new Headers(init?.headers).keys()]
+    expect(headers.filter((name) => /authorization|x-client-secret|x-admin-key|appcheck/i.test(name))).toEqual([])
+    expect(init?.credentials).not.toBe("include")
+  })
+
   it("a creator with no historical catalog is a valid empty answer flagged unavailable, not an error", async () => {
     respond(404, { error: "Historical data unavailable", code: "HISTORICAL_DATA_UNAVAILABLE" })
     const result = await fetchOnThisDay("emma", { month: 3, day: 15 }, FILTERS)

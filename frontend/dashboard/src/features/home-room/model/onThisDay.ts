@@ -13,11 +13,31 @@ export interface MonthDay {
 /** 2024 is a leap year, so it is the calendar every month/day computation walks (Feb has 29 days, Dec 31 -> Jan 1 wraps). */
 const CALENDAR_YEAR = 2024
 
+/** A calendar date in Tokyo: the month/day the view selects, plus the year that decides which years count as previous ones. */
+export interface TokyoDate extends MonthDay {
+  year: number
+}
+
+/** Today's date in Tokyo, whatever the browser's own zone is. */
+export function todayInTokyo(now: Date = new Date()): TokyoDate {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: ON_THIS_DAY_TIME_ZONE, year: "numeric", month: "numeric", day: "numeric" }).formatToParts(now)
+  const pick = (type: string) => Number(parts.find((part) => part.type === type)?.value)
+  return { year: pick("year"), month: pick("month"), day: pick("day") }
+}
+
 /** Today's month/day in Tokyo, whatever the browser's own zone is. */
 export function todayMonthDay(now: Date = new Date()): MonthDay {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone: ON_THIS_DAY_TIME_ZONE, month: "numeric", day: "numeric" }).formatToParts(now)
-  const pick = (type: string) => Number(parts.find((part) => part.type === type)?.value)
-  return { month: pick("month"), day: pick("day") }
+  const { month, day } = todayInTokyo(now)
+  return { month, day }
+}
+
+const DAY_MS = 86_400_000
+/** Tokyo is UTC+9 all year (no daylight saving). */
+const TOKYO_OFFSET_MS = 9 * 3_600_000
+
+/** Milliseconds from `now` to the next midnight in Tokyo. */
+export function msUntilTokyoMidnight(now: Date = new Date()): number {
+  return DAY_MS - ((now.getTime() + TOKYO_OFFSET_MS) % DAY_MS)
 }
 
 /** How many days a month can have (February is 29: the leap day is selectable). */
@@ -53,7 +73,8 @@ export function buildOnThisDayFilters(selection: VideoSectionSelection, contentT
   return { topic: selection, contentType, excludeShorts: true }
 }
 
-/** Stable identity of one On-this-day request: the same key asks for the same data. */
-export function onThisDayQueryKey(creatorId: string, monthDay: MonthDay, filters: OnThisDayFilters): string {
-  return JSON.stringify([creatorId, monthDay.month, monthDay.day, filters.topic, filters.contentType, filters.excludeShorts])
+/** Stable identity of one On-this-day request: the same key asks for the same data. `currentYear` is part of it because the same month/day
+ * answers differently once a new year has started (the year that just ended becomes a previous one). */
+export function onThisDayQueryKey(creatorId: string, monthDay: MonthDay, filters: OnThisDayFilters, currentYear?: number): string {
+  return JSON.stringify([creatorId, monthDay.month, monthDay.day, filters.topic, filters.contentType, filters.excludeShorts, currentYear ?? null])
 }

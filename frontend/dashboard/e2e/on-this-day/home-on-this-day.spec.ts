@@ -7,8 +7,12 @@ import { CREATOR_ID, MEMORY_CATALOG, OSHI_STATUS, PINNED_NOW, SPECIAL_DAYS, THUM
  * (AWS, S3, Firebase, Google, fonts) is aborted. Each test then asserts that nothing was left unanswered and that no deployed API was even attempted. */
 
 const DEV_ORIGIN = "http://localhost:5199"
+const FEATURE_OFF_ORIGIN = "http://localhost:5196"
+/** The Creator Registry's display name of CREATOR_ID. */
+const CREATOR_NAME = "藍沢エマ"
 const FIXTURE_API_ORIGIN = "http://127.0.0.1:8794"
-const OPEN_LABEL = "Show videos from this date in earlier years"
+const OPEN_DESCRIPTION = "Show videos from this date in earlier years" // the button's tooltip
+const OPEN_LABEL = `On this day: ${OPEN_DESCRIPTION}` // its accessible name starts with the visible label
 const EMPTY_TEXT = "No matching videos on this date in earlier years"
 
 interface Recorder {
@@ -23,12 +27,12 @@ interface Recorder {
 }
 
 /** Installs the fail-closed network layer and pins the clock, locale and creator. Must run before the first navigation. */
-async function openHome(page: Page, creatorId = CREATOR_ID): Promise<Recorder> {
+async function openHome(page: Page, creatorId = CREATOR_ID, { locale = "en", origin = DEV_ORIGIN, clock }: { locale?: string; origin?: string; clock?: Date } = {}): Promise<Recorder> {
   const rec: Recorder = { onThisDay: [], unhandled: [], blocked: [], apiOrigins: new Set() }
   await page.context().route("**/*", async (route) => {
     const request = route.request()
     const url = new URL(request.url())
-    if (url.origin === DEV_ORIGIN) return route.continue()
+    if (url.origin === origin) return route.continue()
     if (url.origin === FIXTURE_API_ORIGIN) {
       rec.apiOrigins.add(url.origin)
       const cors = { "access-control-allow-origin": "*" }
@@ -63,9 +67,10 @@ async function openHome(page: Page, creatorId = CREATOR_ID): Promise<Recorder> {
     rec.blocked.push(`${request.method()} ${url.origin}${url.pathname}`)
     return route.abort()
   })
-  await page.clock.setFixedTime(PINNED_NOW) // 2026-11-25 12:00 in Tokyo
-  await page.addInitScript(() => window.localStorage.setItem("yobi.locale", "en"))
-  await page.goto(`/?creator=${creatorId}`, { waitUntil: "domcontentloaded", timeout: 150_000 })
+  if (clock) await page.clock.install({ time: clock }) // a running clock, for the checks that cross midnight
+  else await page.clock.setFixedTime(PINNED_NOW) // 2026-11-25 12:00 in Tokyo
+  await page.addInitScript((value) => window.localStorage.setItem("yobi.locale", value), locale)
+  await page.goto(`${origin}/?creator=${creatorId}`, { waitUntil: "domcontentloaded", timeout: 150_000 })
   await expect(page.locator(".oshi-video-card").first()).toBeVisible({ timeout: 60_000 })
   return rec
 }
@@ -167,6 +172,9 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     await page.getByRole("button", { name: "Previous day" }).click()
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "11", day: "24" })
     await expect(page.locator(".oshi-video-card__title", { hasText: "Previous-day upload" })).toBeVisible()
+    // 11/24 of the current year is already past, and still not a previous year.
+    expect(await yearLabels(page)).toEqual(["2024"])
+    await expect(page.getByText("This year's earlier date must not appear")).toHaveCount(0)
     await page.getByRole("button", { name: "Next day" }).click()
     await page.getByRole("button", { name: "Next day" }).click()
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "11", day: "26" })
@@ -190,6 +198,8 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     await page.getByRole("button", { name: "Next day" }).click() // Dec 31 -> Jan 1 wraps the year boundary
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "1", day: "1" })
     await expect(page.locator(".oshi-video-card__title", { hasText: "New Year upload" })).toBeVisible()
+    expect(await yearLabels(page)).toEqual(["2024"]) // January 1 of the current year is not shown
+    await expect(page.getByText("This New Year must not appear")).toHaveCount(0)
     expectIsolated(rec)
   })
 
@@ -246,7 +256,7 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     // truncated: the backend cut the list at its cap and the view says so
     await page.getByLabel("Month", { exact: true }).selectOption(String(SPECIAL_DAYS.truncated.month))
     await page.getByLabel("Day", { exact: true }).selectOption(String(SPECIAL_DAYS.truncated.day))
-    await expect(page.locator(".oshi-memories__note")).toContainText("Showing the first 500 results")
+    await expect(page.locator(".oshi-memories__note")).toContainText("Showing the newest 500 results")
 
     // error: a failed request is the shelf's own error state, never the empty text
     await page.getByLabel("Month", { exact: true }).selectOption(String(SPECIAL_DAYS.error.month))
@@ -298,6 +308,166 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     await shot(page, "10-fit")
     expectIsolated(rec)
   })
+
+  for (const [locale, openLabel, streamed] of [
+    ["en", OPEN_LABEL, "Streamed"],
+    ["zh-TW", "歷年今日: 顯示往年同一天的影片", "開播"],
+    ["ja", "過去の今日: 過去の年の同じ日の動画を表示", "配信開始"],
+  ]) {
+    test(`every memory card names the creator and shows its lines in full (${locale})`, async ({ page }) => {
+      const rec = await openHome(page, CREATOR_ID, { locale })
+      await page.getByRole("button", { name: openLabel }).click()
+      const cards = page.locator(".oshi-memories__card")
+      await expect(cards.first()).toBeVisible()
+      const count = await cards.count()
+      await expect(page.locator(".oshi-memories__card .oshi-video-card__creator")).toHaveCount(count)
+      expect(new Set(await page.locator(".oshi-memories__card .oshi-video-card__creator").allTextContents())).toEqual(new Set([CREATOR_NAME]))
+      await expect(cards.filter({ hasText: "2025 Minecraft night stream" }).locator(".oshi-video-card__meta")).toContainText(streamed)
+      // The extra line must not be cut off by the card's fixed height: title, creator and date lines all end inside their card.
+      const clipped = await cards.evaluateAll((nodes) =>
+        nodes.flatMap((node) => {
+          const card = node.querySelector(".oshi-video-card")!.getBoundingClientRect()
+          return Array.from(node.querySelectorAll(".oshi-video-card__title, .oshi-video-card__creator, .oshi-video-card__meta"))
+            .map((line) => ({ line: line.className, overshoot: line.getBoundingClientRect().bottom - card.bottom, height: line.getBoundingClientRect().height }))
+            .filter((box) => box.overshoot > 0.5 || box.height < 11)
+        }),
+      )
+      expect(clipped).toEqual([])
+      await shot(page, `11-creator-names-${locale}`)
+      expectIsolated(rec)
+    })
+  }
+
+  test("with the feature switch off the Home has no On this day control, request or card line", async ({ page }) => {
+    const rec = await openHome(page, CREATOR_ID, { origin: FEATURE_OFF_ORIGIN })
+    await expect(page.locator(".oshi-video-card__title", { hasText: "Shelf video one" })).toBeVisible()
+    await expect(page.getByLabel("Sort videos")).toBeVisible()
+    await expect(page.getByLabel("Content type", { exact: true })).toBeVisible()
+    await expect(page.getByRole("button", { name: OPEN_LABEL })).toHaveCount(0)
+    await expect(page.getByText("On this day")).toHaveCount(0)
+    await expect(page.locator('[class*="oshi-videos__memories"], [class*="oshi-memories"], .oshi-video-card__creator')).toHaveCount(0)
+    await tag(page, "MV").click()
+    await expect(page.locator(".oshi-video-card").first()).toBeVisible()
+    expect(rec.onThisDay).toEqual([])
+    await shot(page, "12-feature-off")
+    expectIsolated(rec)
+  })
+
+  test("opening On this day does not narrow the Topic Tags", async ({ page }) => {
+    const rec = await openHome(page)
+    await expect(tag(page, "MV")).toBeVisible()
+    const width = () => page.locator(".oshi-videos__tags").evaluate((node) => node.clientWidth)
+    const closed = await width()
+    await toggle(page).click()
+    await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
+    expect(await width(), `closed ${closed}px`).toBeGreaterThanOrEqual(closed - 1)
+    // The two number dropdowns still show their two digits in full, and the toggle keeps its name.
+    for (const label of ["Month", "Day"]) {
+      const select = page.getByLabel(label, { exact: true })
+      await select.selectOption(label === "Month" ? "12" : "28")
+      expect(await select.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), `${label} is not clipped`).toBe(true)
+    }
+    await expect(toggle(page)).toHaveAttribute("title", OPEN_DESCRIPTION)
+    await shot(page, "13-tag-row")
+    expectIsolated(rec)
+  })
+
+  test("a held-down date step sends few requests and shows the date it stopped on", async ({ page }) => {
+    const rec = await openHome(page)
+    await toggle(page).click()
+    await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
+    const before = rec.onThisDay.length
+    const next = page.getByRole("button", { name: "Next day" })
+    for (let i = 0; i < 20; i++) await next.click()
+    await expect(page.getByLabel("Day", { exact: true })).toHaveValue("15") // 11/25 + 20 days
+    await expect(page.getByLabel("Month", { exact: true })).toHaveValue("12")
+    await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "12", day: "15" })
+    await expect(page.locator(".oshi-memories__empty")).toBeVisible()
+    expect(rec.onThisDay.length - before, "far fewer requests than presses").toBeLessThan(15)
+    expectIsolated(rec)
+  })
+
+  test("the date follows Tokyo past midnight while the page stays open", async ({ page }) => {
+    const rec = await openHome(page, CREATOR_ID, { clock: new Date("2026-11-25T14:59:50Z") }) // 23:59:50 in Tokyo
+    await toggle(page).click()
+    await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
+    await expect(page.getByLabel("Day", { exact: true })).toHaveValue("25")
+    await page.clock.fastForward(20_000)
+    await expect(page.getByLabel("Day", { exact: true })).toHaveValue("26")
+    await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "11", day: "26" })
+    await expect(page.locator(".oshi-video-card__title", { hasText: "Next-day stream" })).toBeVisible()
+    expectIsolated(rec)
+  })
+
+  for (const words of [
+    { locale: "en", visible: "On this day", description: "Show videos from this date in earlier years", prev: "Previous day", month: "Month", day: "Day", next: "Next day" },
+    { locale: "zh-TW", visible: "歷年今日", description: "顯示往年同一天的影片", prev: "前一天", month: "月份", day: "日期", next: "後一天" },
+    { locale: "ja", visible: "過去の今日", description: "過去の年の同じ日の動画を表示", prev: "前の日", month: "月", day: "日", next: "次の日" },
+  ]) {
+    test(`keyboard alone opens, steps, picks and closes the view, and every control is named (${words.locale})`, async ({ page }) => {
+      const rec = await openHome(page, CREATOR_ID, { locale: words.locale })
+      const button = page.locator("button.oshi-videos__memories-toggle")
+      /** The focused element is `target`, was reached by keyboard, and draws a solid focus ring. */
+      const expectKeyboardFocus = async (target: ReturnType<Page["locator"]>) => {
+        await expect(target).toBeFocused()
+        expect(await target.evaluate((node) => ({ visible: node.matches(":focus-visible"), outline: getComputedStyle(node).outlineStyle }))).toEqual({ visible: true, outline: "solid" })
+      }
+      // The name starts with the visible label; the description stays as the tooltip. Where the label is hidden (icon only) the name is unchanged.
+      const name = `${words.visible}: ${words.description}`
+      await expect(button).toHaveAccessibleName(name)
+      await expect(button).toHaveAttribute("title", words.description)
+      const shown = (await button.innerText()).trim()
+      expect(shown === "" || name.startsWith(shown), `visible text "${shown}"`).toBe(true)
+      expect(await button.locator("svg").getAttribute("aria-hidden")).toBe("true")
+
+      await button.focus()
+      await page.keyboard.press("Shift+Tab")
+      await page.keyboard.press("Tab")
+      await expectKeyboardFocus(button)
+      await page.keyboard.press("Enter")
+      await expect(button).toHaveAttribute("aria-pressed", "true")
+      await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
+      await expectKeyboardFocus(button)
+      await expect(button).toHaveAccessibleName(name) // still named once it is icon only
+      expect(await button.locator("svg").isVisible()).toBe(true)
+
+      const controls = [words.prev, words.month, words.day, words.next].map((label) => page.getByLabel(label, { exact: true }))
+      for (const [index, control] of controls.entries()) {
+        await page.keyboard.press("Tab")
+        await expectKeyboardFocus(control)
+        await expect(control).toHaveAccessibleName([words.prev, words.month, words.day, words.next][index])
+      }
+      const [previous, month, day, next] = controls
+      for (const icon of [previous, next]) expect(await icon.locator("svg").getAttribute("aria-hidden")).toBe("true")
+      await page.keyboard.press("Enter") // next day
+      await expect(day).toHaveValue("26")
+      await previous.focus()
+      await page.keyboard.press("Space")
+      await expect(day).toHaveValue("25")
+      await month.focus()
+      await page.keyboard.press("ArrowUp")
+      await expect(month).toHaveValue("10")
+      await page.keyboard.press("ArrowDown")
+      await expect(month).toHaveValue("11")
+      await expect(page.locator(".oshi-memories__card").first()).toBeVisible()
+
+      // Onwards by Tab to a memory card, which opens like any shelf card.
+      await next.focus()
+      const inCard = () => page.evaluate(() => Boolean(document.activeElement?.closest(".oshi-memories__card")))
+      for (let step = 0; step < 15 && !(await inCard()); step++) await page.keyboard.press("Tab")
+      expect(await inCard(), "a memory card is reachable by Tab").toBe(true)
+      await page.keyboard.press("Enter")
+      await expect(page.locator('iframe[src*="mem-"]')).toHaveCount(1)
+
+      await button.focus()
+      await page.keyboard.press("Space")
+      await expect(button).toHaveAttribute("aria-pressed", "false")
+      await expect(page.locator(".oshi-memories__year")).toHaveCount(0)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "no horizontal page overflow").toBe(true)
+      await shot(page, `14-keyboard-${words.locale}`)
+      expectIsolated(rec)
+    })
+  }
 
   test("opening a memory uses the normal video selection path", async ({ page }) => {
     const rec = await openHome(page)

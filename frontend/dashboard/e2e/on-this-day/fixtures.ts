@@ -30,7 +30,10 @@ const short = (videoId: string, date: string, title: string): MemoryRow => ({
   videoId, title, topic: null, contentType: "short", date, eventAt: `${date}T12:00:00+09:00`, dateKind: "published",
 })
 
-/** The synthetic catalog the on-this-day responder filters. Today is 2026-11-25, so those rows of THIS year never match (earlier years only). */
+/** The current calendar year at PINNED_NOW: none of its dates is a "previous year", whether past, today or still to come. */
+const CURRENT_YEAR = PINNED_NOW.getUTCFullYear()
+
+/** The synthetic catalog the on-this-day responder filters. Rows of CURRENT_YEAR (2026) must never be returned. */
 export const MEMORY_CATALOG: MemoryRow[] = [
   // 11/25 in earlier years (the default date)
   live("mem-2025-live", "2025-11-25", "minecraft", "2025 Minecraft night stream"),
@@ -48,8 +51,10 @@ export const MEMORY_CATALOG: MemoryRow[] = [
   // year boundary
   live("mem-2025-1231", "2025-12-31", "minecraft", "New Year's Eve stream"),
   upload("mem-2024-0101", "2024-01-01", "mv", "New Year upload"),
-  // this year's same date must never be returned (not an earlier year)
+  // the current calendar year must never be returned: today's date, and dates already past this year
   live("mem-2026-today", "2026-11-25", "minecraft", "TODAY must not appear"),
+  live("mem-2026-1124", "2026-11-24", "minecraft", "This year's earlier date must not appear"),
+  upload("mem-2026-0101", "2026-01-01", "mv", "This New Year must not appear"),
   // a day with many results, for the truncated note
   live("mem-2023-0707", "2023-07-07", "minecraft", "Tanabata stream"),
 ]
@@ -110,7 +115,7 @@ export function onThisDayResponse(params: URLSearchParams) {
   const excludeShorts = params.get("excludeShorts") === "true"
   const rows = MEMORY_CATALOG.filter((row) => {
     const [year, rowMonth, rowDay] = row.date.split("-").map(Number)
-    if (rowMonth !== month || rowDay !== day || year >= 2026) return false
+    if (rowMonth !== month || rowDay !== day || year >= CURRENT_YEAR) return false
     if (topic !== "all" && row.topic !== topic) return false
     if (contentType !== "all" && row.contentType !== contentType) return false
     if (excludeShorts && row.contentType === "short") return false

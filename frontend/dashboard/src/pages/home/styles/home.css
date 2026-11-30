@@ -1446,6 +1446,16 @@
   color: var(--oshi-text-1);
 }
 
+/* Keyboard focus ring for the On-this-day controls only. They reuse .oshi-videos__sort for their skin, and that class suppresses the app-wide
+   :focus-visible ring (rule above), which left keyboard users with no focus indicator on them. This restores the same app-wide ring for them and
+   changes nothing in any other state: an outline takes no layout space, so geometry and the not-focused appearance are unchanged. */
+.oshi-videos__memories-toggle:focus-visible,
+.oshi-videos__memories-step:focus-visible,
+.oshi-videos__memories-select:focus-visible {
+  outline: 2px solid var(--theme-primary);
+  outline-offset: 2px;
+}
+
 /* Month and day are short numbers (language-neutral and narrow), so the controls fit beside the tags. */
 .oshi-videos__memories-select {
   min-width: 0;
@@ -1459,6 +1469,30 @@
   justify-content: center;
 
   padding: 0;
+}
+
+/* Tablet and ordinary desktop widths with the date controls open: they replace the Sort dropdown but are wider than it, which cut the Topic Tags
+   shorter (at 1024px to a single tag). The toggle becomes the same icon-only square the phone uses (its name stays in aria-label and the tooltip)
+   and the two short number dropdowns take only what they need, so the tag strip is no narrower than before opening. Wider screens have room for
+   every tag and keep the labelled toggle; phones have their own rules at the end of this file. */
+@media (min-width: 768px) and (max-width: 1600px) {
+  .oshi-videos__controls:has(.oshi-videos__memories-step) .oshi-videos__memories-toggle {
+    width: 22px;
+
+    justify-content: center;
+
+    padding: 0;
+  }
+
+  .oshi-videos__controls:has(.oshi-videos__memories-step) .oshi-videos__memories-label {
+    display: none;
+  }
+
+  .oshi-videos__controls .oshi-videos__memories-select {
+    width: 40px;
+
+    padding-inline: 3px;
+  }
 }
 
 .oshi-memories__year {
@@ -1797,6 +1831,24 @@
 
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+/* The creator's name, on the On-this-day cards only (the shelf's own cards have no such line). */
+.oshi-video-card__creator {
+  display: block;
+
+  margin-top: 2px;
+
+  overflow: hidden;
+
+  color: var(--oshi-text-2);
+
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 12px;
+
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .oshi-video-card__meta {

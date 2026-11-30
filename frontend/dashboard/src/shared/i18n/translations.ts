@@ -56,6 +56,7 @@ export type TranslationKey =
   | "memories.unavailable"
   | "memories.coverage"
   | "memories.undated"
+  | "memories.undatedOne"
   | "memories.truncated"
   | "memories.kind.actualStart"
   | "memories.kind.published"
@@ -381,7 +382,8 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
     "memories.unavailable": "此創作者尚無可用的歷史資料",
     "memories.coverage": "資料庫收錄自 {{date}}",
     "memories.undated": "另有 {{count}} 場直播尚無開播日期紀錄,無法顯示於此",
-    "memories.truncated": "僅顯示前 {{count}} 筆",
+    "memories.undatedOne": "另有 {{count}} 場直播尚無開播日期紀錄,無法顯示於此",
+    "memories.truncated": "僅顯示最新的 {{count}} 筆",
     "memories.kind.actualStart": "開播",
     "memories.kind.published": "發布",
     "recentVideos.viewAll": "查看全部",
@@ -706,7 +708,8 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
     "memories.unavailable": "Historical data is not available for this creator yet",
     "memories.coverage": "Catalog covers from {{date}}",
     "memories.undated": "{{count}} livestreams have no recorded start date yet and cannot appear here",
-    "memories.truncated": "Showing the first {{count}} results",
+    "memories.undatedOne": "{{count}} livestream has no recorded start date yet and cannot appear here",
+    "memories.truncated": "Showing the newest {{count}} results",
     "memories.kind.actualStart": "Streamed",
     "memories.kind.published": "Published",
     "recentVideos.viewAll": "View All",
@@ -1021,16 +1024,17 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
     "recentVideos.empty.latestLive": "最新配信はありません",
     "recentVideos.empty.other": "動画がありません",
     "memories.toggle": "過去の今日",
-    "memories.toggleAria": "過去の同じ日の動画を表示",
+    "memories.toggleAria": "過去の年の同じ日の動画を表示",
     "memories.prevDayAria": "前の日",
     "memories.nextDayAria": "次の日",
     "memories.monthAria": "月",
     "memories.dayAria": "日",
-    "memories.empty": "過去の同じ日に該当する動画はありません",
+    "memories.empty": "過去の年の同じ日に該当する動画はありません",
     "memories.unavailable": "このクリエイターの過去データはまだ利用できません",
     "memories.coverage": "データは{{date}}以降を収録",
     "memories.undated": "配信開始日が未記録の配信が{{count}}件あり、ここには表示できません",
-    "memories.truncated": "最初の{{count}}件を表示中",
+    "memories.undatedOne": "配信開始日が未記録の配信が{{count}}件あり、ここには表示できません",
+    "memories.truncated": "新しい順に{{count}}件を表示中",
     "memories.kind.actualStart": "配信開始",
     "memories.kind.published": "公開",
     "recentVideos.viewAll": "すべて見る",

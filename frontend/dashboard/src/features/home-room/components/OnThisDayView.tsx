@@ -80,7 +80,8 @@ function memoryMeta(video: MemoryVideo, locale: Locale, topicLabels: ReadonlyMap
 function coverageNotes(result: OnThisDayResult, locale: Locale): string[] {
   const notes: string[] = []
   if (result.coverage.catalogStart) notes.push(t(locale, "memories.coverage", { date: result.coverage.catalogStart }))
-  if (result.coverage.undatedLivestreams > 0) notes.push(t(locale, "memories.undated", { count: String(result.coverage.undatedLivestreams) }))
+  const undated = result.coverage.undatedLivestreams
+  if (undated > 0) notes.push(t(locale, undated === 1 ? "memories.undatedOne" : "memories.undated", { count: String(undated) }))
   if (result.truncated) notes.push(t(locale, "memories.truncated", { count: String(result.total) }))
   return notes
 }

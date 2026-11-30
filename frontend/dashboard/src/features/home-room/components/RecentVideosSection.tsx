@@ -28,7 +28,9 @@ import {
 } from "../model/oshiVideosQuery"
 import { useOshiVideos } from "../hooks/useOshiVideos"
 import { useOnThisDay } from "../hooks/useOnThisDay"
-import { buildOnThisDayFilters, todayMonthDay, type MonthDay } from "../model/onThisDay"
+import { useTokyoToday } from "../hooks/useTokyoToday"
+import { buildOnThisDayFilters, type MonthDay } from "../model/onThisDay"
+import { isOnThisDayEnabled } from "../model/onThisDayFeature"
 import { topicLabel } from "../model/videoTopicCatalog"
 import type { HomeAllFeed } from "../hooks/useHomeAllFeed"
 import { useVideoTopicCatalog } from "../hooks/useVideoTopicCatalog"
@@ -81,7 +83,20 @@ function formatCardMeta(video: RecentVideo): string {
 /** The card's own thumbnail sits above its title, using YouTube's own
  * thumbnail JPG endpoint -- no separate fetch, keyed only by the real
  * videoId the API returned (never a substituted placeholder video). */
-function VideoThumbCard({ video, onOpen, meta: metaOverride }: { video: RecentVideo; onOpen: (video: RecentVideo) => void; meta?: string }) {
+function VideoThumbCard({
+  video,
+  onOpen,
+  meta: metaOverride,
+  creatorName,
+  lazyThumbnail,
+}: {
+  video: RecentVideo
+  onOpen: (video: RecentVideo) => void
+  meta?: string
+  creatorName?: string
+  /** Load the picture only when the card nears the visible part of its track (an On-this-day answer can hold hundreds of cards). */
+  lazyThumbnail?: boolean
+}) {
   const [thumbFailed, setThumbFailed] = useState(false)
   const [locale] = useLocale()
   const isLiveNow = video.contentFormat === "live_now"
@@ -107,6 +122,8 @@ function VideoThumbCard({ video, onOpen, meta: metaOverride }: { video: RecentVi
           <span className="home-placeholder">No thumbnail</span>
         ) : (
           <img
+            // Before src: the loading mode must be set when the address is.
+            loading={lazyThumbnail ? "lazy" : undefined}
             src={`https://img.youtube.com/vi/${video.videoId}/hqdefault.jpg`}
             alt=""
             draggable={false}
@@ -117,6 +134,7 @@ function VideoThumbCard({ video, onOpen, meta: metaOverride }: { video: RecentVi
       </span>
       <span className="oshi-video-card__body">
         <span className="oshi-video-card__title">{video.title}</span>
+        {creatorName && <span className="oshi-video-card__creator">{creatorName}</span>}
         {meta && <span className="oshi-video-card__meta">{meta}</span>}
       </span>
     </button>
@@ -126,10 +144,10 @@ function VideoThumbCard({ video, onOpen, meta: metaOverride }: { video: RecentVi
 /** The drag-aware open of the track a card sits in: a pointerup that ends a real drag must not also open the card under it (see VideoTrack). */
 const TrackOpenContext = createContext<(video: RecentVideo) => void>(() => {})
 
-/** An On-this-day card: the shelf's own card, opened through the enclosing track's drag-aware open. */
-function MemoryCard({ video, meta }: { video: RecentVideo; meta: string }) {
+/** An On-this-day card: the shelf's own card with the creator's name, opened through the enclosing track's drag-aware open. */
+function MemoryCard({ video, meta, creatorName }: { video: RecentVideo; meta: string; creatorName?: string }) {
   const open = useContext(TrackOpenContext)
-  return <VideoThumbCard video={video} meta={meta} onOpen={open} />
+  return <VideoThumbCard video={video} meta={meta} creatorName={creatorName} onOpen={open} lazyThumbnail />
 }
 
 /** Phone search results: ONE video per row, stacked vertically (never a carousel or a grid), each the same card as the shelf's, so the
@@ -552,9 +570,14 @@ export function RecentVideosSection({ creatorId, onSelectVideo, allFeed }: Recen
   const [viewWindow, setViewWindow] = useState<VideoViewWindow>("total")
   const [contentType, setContentType] = useState<VideoContentType>("all")
   // F37 On this day: a view of the SAME track (not a page): the creator's videos from this month/day in earlier years, filtered by the Topic Tags and the
-  // content-type dropdown already on this header. The date starts at today in Tokyo and is explored with the previous / next / month / day controls.
+  // content-type dropdown already on this header. The date is today in Tokyo (following midnight while the page stays open) until the visitor picks
+  // another one with the previous / next / month / day controls; picking today again resumes following it.
+  const onThisDayEnabled = isOnThisDayEnabled()
   const [memoriesOpen, setMemoriesOpen] = useState(false)
-  const [memoryDate, setMemoryDate] = useState<MonthDay>(() => todayMonthDay())
+  const tokyoToday = useTokyoToday(onThisDayEnabled)
+  const [pickedDate, setPickedDate] = useState<MonthDay | null>(null)
+  const memoryDate: MonthDay = pickedDate ?? { month: tokyoToday.month, day: tokyoToday.day }
+  const pickMemoryDate = (next: MonthDay) => setPickedDate(next.month === tokyoToday.month && next.day === tokyoToday.day ? null : next)
   const topicCatalog = useVideoTopicCatalog(fetchVideoTopics)
   // Desktop search: no separate open/close gesture and no submit step -- every keystroke's onChange IS the query. While Search is
   // active (the normalized query meets useVideoSearch's activation threshold) the shelf shows the creator's multilingual search
@@ -611,8 +634,10 @@ export function RecentVideosSection({ creatorId, onSelectVideo, allFeed }: Recen
   const search = useVideoSearch(searchQuery, searchBase, { isComposing, topics: searchTopics })
   const isSearchActive = search.active
   const showMemories = memoriesOpen && !isSearchActive
+  // The selected creator's name as the Creator Registry shows it, for the On-this-day cards' creator line.
+  const memoryCreatorName = resolveCreatorKey(creatorId)?.displayName.replace(/\n/g, " ")
   const memoryFilters = useMemo(() => buildOnThisDayFilters(selectedTag, contentType), [selectedTag, contentType])
-  const memories = useOnThisDay(canonicalCreatorId, memoryDate, memoryFilters, showMemories)
+  const memories = useOnThisDay(canonicalCreatorId, memoryDate, memoryFilters, showMemories, tokyoToday.year)
   const memoryTopicLabels = useMemo(
     () => new Map((topicCatalog.state.status === "success" ? topicCatalog.state.topics : []).map((topic) => [topic.id, topicLabel(topic, locale)])),
     [topicCatalog.state, locale],
@@ -724,19 +749,22 @@ export function RecentVideosSection({ creatorId, onSelectVideo, allFeed }: Recen
                 locale={locale}
                 hidden={!showShelfFilters || (!isSearchActive && selectedTag === SHORT_VIDEO_FILTER)}
               />
-              <button
-                type="button"
-                className="oshi-videos__sort oshi-videos__memories-toggle"
-                aria-pressed={memoriesOpen}
-                aria-label={t(locale, "memories.toggleAria")}
-                title={t(locale, "memories.toggleAria")}
-                onClick={() => setMemoriesOpen((open) => !open)}
-              >
-                <History size={12} aria-hidden="true" />
-                <span className="oshi-videos__memories-label">{t(locale, "memories.toggle")}</span>
-              </button>
+              {onThisDayEnabled && (
+                <button
+                  type="button"
+                  className="oshi-videos__sort oshi-videos__memories-toggle"
+                  aria-pressed={memoriesOpen}
+                  // The name starts with the visible label, so speaking it activates the button (the label is hidden where the button is icon-only).
+                  aria-label={`${t(locale, "memories.toggle")}: ${t(locale, "memories.toggleAria")}`}
+                  title={t(locale, "memories.toggleAria")}
+                  onClick={() => setMemoriesOpen((open) => !open)}
+                >
+                  <History size={12} aria-hidden="true" />
+                  <span className="oshi-videos__memories-label">{t(locale, "memories.toggle")}</span>
+                </button>
+              )}
               {showMemories ? (
-                <MemoryDateControls monthDay={memoryDate} onChange={setMemoryDate} locale={locale} />
+                <MemoryDateControls monthDay={memoryDate} onChange={pickMemoryDate} locale={locale} />
               ) : (
                 <>
                   <VideoSortDropdown value={sortOption} onChange={setSortOption} locale={locale} hidden={!showShelfFilters} />
@@ -773,7 +801,7 @@ export function RecentVideosSection({ creatorId, onSelectVideo, allFeed }: Recen
             result={memories.result}
             locale={locale}
             topicLabels={memoryTopicLabels}
-            renderCard={(video, meta) => <MemoryCard video={video} meta={meta} />}
+            renderCard={(video, meta) => <MemoryCard video={video} meta={meta} creatorName={memoryCreatorName} />}
           />
         ) : undefined}
       </VideoTrack>
