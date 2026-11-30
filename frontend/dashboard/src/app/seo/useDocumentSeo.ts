@@ -26,8 +26,8 @@ function setMeta(document: Document, attribute: "name" | "property", key: string
 export function applyDocumentSeo(document: Document, seo: PageSeo): void {
   document.title = seo.title
   setMeta(document, "name", "description", seo.description)
-  setMeta(document, "property", "og:title", seo.title)
-  setMeta(document, "property", "og:description", seo.description)
+  setMeta(document, "property", "og:title", seo.ogTitle ?? seo.title)
+  setMeta(document, "property", "og:description", seo.ogDescription ?? seo.description)
   setMeta(document, "property", "og:image", seo.ogImage)
   if (seo.canonicalUrl) {
     const link = upsertHead(document, 'link[rel="canonical"]', () => {

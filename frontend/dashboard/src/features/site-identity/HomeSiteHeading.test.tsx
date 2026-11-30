@@ -1,5 +1,5 @@
-/** Home's page heading: the site's own name is the page's <h1>, what OshiYobi is, the page links, and a live line built only from the shared
- * /live-streams data -- a neutral dash until that data has answered in this session (or when it failed), never an invented status. */
+/** Home's page heading: the site's own name is the page's <h1>, the page links, and a live line built only from the shared /live-streams
+ * data -- a neutral dash until that data has answered in this session (or when it failed), never an invented status. No description text. */
 import { render, screen, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { HomeSiteHeading } from "./HomeSiteHeading"
@@ -41,11 +41,12 @@ describe("HomeSiteHeading", () => {
     expect(headings[0]).toHaveTextContent("OshiYobi – 推しが呼んでる。")
   })
 
-  it("says what OshiYobi is and links Schedule, Settings and About -- never a creator URL", () => {
+  it("links Schedule, Settings and About -- never a creator URL -- and carries no description sentence", () => {
     mockStatuses(statusesWith([]), true)
     render(<HomeSiteHeading />)
     const section = screen.getByRole("region", { name: "OshiYobi – 推しが呼んでる。" })
-    expect(section).toHaveTextContent(SITE_INTRO_COPY.en.lead)
+    // The whole visible text: the heading, the two live lines and the three link names, nothing else.
+    expect(section.textContent).toBe("OshiYobi – 推しが呼んでる。No creator is live right now.Starting within 24 hours: 0Live ScheduleSettingsMore about OshiYobi")
     expect(within(section).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["/schedule", "/setting", "/about"])
     expect(section.querySelector('a[href^="/creator"]')).toBeNull()
   })
