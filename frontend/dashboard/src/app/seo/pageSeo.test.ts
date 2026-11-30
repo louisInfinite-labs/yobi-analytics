@@ -62,7 +62,19 @@ describe("titles, descriptions and canonicals", () => {
   })
 
   it("names the site, not a creator, on the home page", () => {
-    expect(seoOf("/").title).toBe("OshiYobi – VTuber live status, schedule & new videos")
+    expect(seoOf("/").title).toBe("OshiYobi – Hololive & VSPO VTuber Live & Schedule")
+  })
+
+  it("the home page's <title> names both groups while its link-preview title and <h1> keep their own wording", () => {
+    const html = render("/")
+    expect(attr(head(html), /<title>([^<]*)<\/title>/)).toBe("OshiYobi – Hololive &amp; VSPO VTuber Live &amp; Schedule")
+    expect(attr(head(html), /property="og:title" content="([^"]+)"/)).toBe("OshiYobi – VTuber live status, schedule &amp; new videos")
+    expect(body(html)).toContain("<h1>OshiYobi – 推しが呼んでる。</h1>")
+    // Every other page's two titles stay the same string.
+    for (const path of SEO_PAGE_PATHS.filter((p) => p !== "/")) {
+      const other = head(render(path))
+      expect(attr(other, /property="og:title" content="([^"]+)"/), path).toBe(attr(other, /<title>([^<]*)<\/title>/))
+    }
   })
 })
 
@@ -85,16 +97,23 @@ describe("rendered pages", () => {
     for (const keep of ['rel="manifest" href="/manifest.webmanifest"', 'rel="apple-touch-icon"', "apple-mobile-web-app-capable", "/assets/index-test.js"]) expect(html).toContain(keep)
   })
 
-  it("the home page: the site's name as its one <h1>, what it is and offers, and the site links -- no creator list", () => {
+  it("the home page: the site's name as its one <h1> and the site links -- no explanatory text, no creator list", () => {
     const b = body(render("/"))
-    expect(b).toContain('<div id="root"><main data-seo-static>')
+    // The whole static body: nothing else can flash before the app loads.
+    expect(b).toContain(
+      '<div id="root"><main data-seo-static><h1>OshiYobi – 推しが呼んでる。</h1><nav aria-label="OshiYobi"><a href="/">OshiYobi home</a> · <a href="/schedule">Live schedule</a> · <a href="/about">About</a></nav></main></div>',
+    )
     expect(b).not.toMatch(/clip:|clip-path|position:absolute|display:none|visibility:hidden|\bhidden\b/) // no hidden, SEO-only copy
     expect(b.match(/<h1>/g)).toHaveLength(1)
-    expect(b).toContain("<h1>OshiYobi – 推しが呼んでる。</h1>")
-    expect(b).toContain("Live Status: see who is live or about to go live")
-    expect(b).toContain('<a href="/">OshiYobi home</a>')
-    expect(b).toContain('<a href="/schedule">Live schedule</a>')
-    expect(b).toContain('<a href="/about">About</a>')
+    expect(b).not.toMatch(/<p>|<ul>|<li>/)
+  })
+
+  it("the home page's description stays in its metadata", () => {
+    const h = head(render("/"))
+    const description = seoOf("/").description
+    expect(description).toMatch(/^OshiYobi is a tracking platform for VTuber fans/)
+    expect(h).toContain(`<meta name="description" content="${description}" />`)
+    expect(h).toContain(`<meta property="og:description" content="${description}" />`)
   })
 
   it("no generated page links, canonicalises or points structured data at a creator URL", () => {

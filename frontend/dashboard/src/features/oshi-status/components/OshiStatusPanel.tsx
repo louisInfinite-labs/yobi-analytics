@@ -28,7 +28,6 @@ import { RecentActivityRow, StatusThumbnail } from "./RecentActivityRow"
 import { LatestActivityView } from "./LatestActivityView"
 import { MilestoneDialog } from "./MilestoneDialog"
 import type { CreatorStatus } from "../../live-status/model/creatorStatus"
-import { HomeSiteIntro } from "../../site-identity/HomeSiteIntro"
 import { HomeSiteHeading } from "../../site-identity/HomeSiteHeading"
 
 /** Shown for any number the backend has not provided (still loading, the request failed, or no
@@ -360,9 +359,6 @@ export function OshiStatusPanel({ creatorId, status, feed, now, onSelectVideo, n
             </div>
           )}
         </section>
-        {/* How to get around the site, closing the column on phone/tablet. Not on desktop: there Latest Activity scrolls on through the whole
-            feed inside this column, so nothing after it could be reached (the heading above already describes the site and links the pages). */}
-        {!isDesktop && <HomeSiteIntro />}
       </div>
       {milestoneDialog.open && (
         <MilestoneDialog

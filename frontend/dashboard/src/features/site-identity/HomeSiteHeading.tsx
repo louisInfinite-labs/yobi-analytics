@@ -6,9 +6,9 @@ import { liveSummaryLines } from "./liveSummary"
 import { SITE_INTRO_COPY } from "./siteIntroCopy"
 import "./styles/homeSiteIntro.css"
 
-/** Home's page heading: the site's own name as the page's one <h1> (the same words as the static HTML's <h1>), what OshiYobi is, the live
- * line, and links to the other pages. At the top of the status column -- right under the player on phones, at the top of the right column on
- * desktop -- so it is the first thing after the video. The creator being shown keeps its name as a heading one level below. */
+/** Home's page heading: the site's own name as the page's one <h1> (the same words as the static HTML's <h1>), the live line, and links to
+ * the other pages. At the top of the status column -- right under the player on phones, at the top of the right column on desktop -- so it
+ * is the first thing after the video. The creator being shown keeps its name as a heading one level below. */
 export function HomeSiteHeading() {
   const [locale] = useLocale()
   const { statuses, statusKnown } = useCreatorStatuses()
@@ -18,7 +18,6 @@ export function HomeSiteHeading() {
       <h1 id="home-site-heading-title" className="home-site-heading__title">
         {SITE_NAME} – {SITE_TAGLINE}
       </h1>
-      <p className="home-site-heading__lead">{copy.lead}</p>
       <div className="home-site-heading__live">
         {liveSummaryLines(statuses, statusKnown, copy).map((line) => (
           <p key={line}>{line}</p>
