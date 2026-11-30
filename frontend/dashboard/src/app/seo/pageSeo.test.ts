@@ -47,7 +47,30 @@ describe("titles, descriptions and canonicals", () => {
     for (const seo of all) {
       expect(seo.title.length, seo.path).toBeGreaterThan(5)
       expect(seo.description.length, seo.path).toBeGreaterThan(30)
-      expect(seo.description.length, seo.path).toBeLessThanOrEqual(220)
+      expect(seo.description.length, seo.path).toBeLessThanOrEqual(160)
+    }
+    expect(NOT_FOUND_SEO.description.length).toBeGreaterThan(30)
+    expect(NOT_FOUND_SEO.description.length).toBeLessThanOrEqual(160)
+  })
+
+  it("the home meta description is concise and says what the site offers", () => {
+    const { description } = seoOf("/")
+    expect(description).toBe(
+      "OshiYobi tracks Hololive and VSPO VTuber livestreams, schedules and new videos, helping fans follow their favorite creators in one place.",
+    )
+    for (const word of ["OshiYobi", "Hololive", "VSPO", "VTuber", "livestreams", "schedules", "videos"]) expect(description).toContain(word)
+  })
+
+  it("keeps the home page's link preview as it was and shows no explanatory sentence: only the meta description is the short one", () => {
+    const preview =
+      "OshiYobi is a tracking platform for VTuber fans: livestreams, new videos and upcoming-stream schedules from Hololive and VSPO creators in one place, with live and new-video notifications."
+    const html = render("/")
+    expect(attr(head(html), /name="description" content="([^"]+)"/)).toBe(seoOf("/").description)
+    expect(attr(head(html), /property="og:description" content="([^"]+)"/)).toBe(preview)
+    expect(body(html)).not.toContain(preview)
+    expect(body(html)).not.toContain(seoOf("/").description)
+    for (const path of SEO_PAGE_PATHS.filter((p) => p !== "/")) {
+      expect(attr(head(render(path)), /property="og:description" content="([^"]+)"/), path).toBe(attr(head(render(path)), /name="description" content="([^"]+)"/))
     }
   })
 
@@ -110,10 +133,11 @@ describe("rendered pages", () => {
 
   it("the home page's description stays in its metadata", () => {
     const h = head(render("/"))
-    const description = seoOf("/").description
-    expect(description).toMatch(/^OshiYobi is a tracking platform for VTuber fans/)
+    const { description, ogDescription } = seoOf("/")
+    expect(description).toMatch(/^OshiYobi tracks Hololive and VSPO VTuber livestreams/)
+    expect(ogDescription).toMatch(/^OshiYobi is a tracking platform for VTuber fans/)
     expect(h).toContain(`<meta name="description" content="${description}" />`)
-    expect(h).toContain(`<meta property="og:description" content="${description}" />`)
+    expect(h).toContain(`<meta property="og:description" content="${ogDescription}" />`)
   })
 
   it("no generated page links, canonicalises or points structured data at a creator URL", () => {

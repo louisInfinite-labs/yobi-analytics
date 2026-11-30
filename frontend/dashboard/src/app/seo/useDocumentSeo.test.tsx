@@ -28,6 +28,19 @@ describe("applyDocumentSeo", () => {
     expect(meta('meta[name="robots"]')).toBeNull()
   })
 
+  it("keeps the home page's short meta description and its separate link-preview description after navigating away and back", () => {
+    const home = resolvePageSeo("/")!
+    const content = (selector: string) => meta(selector)?.getAttribute("content")
+    for (const page of [home, resolvePageSeo("/schedule")!, home]) {
+      applyDocumentSeo(document, page)
+      expect(content('meta[name="description"]')).toBe(page.description)
+      expect(content('meta[property="og:description"]')).toBe(page.ogDescription ?? page.description)
+    }
+    expect(content('meta[name="description"]')!.length).toBeLessThanOrEqual(160)
+    expect(content('meta[property="og:description"]')).not.toBe(content('meta[name="description"]'))
+    expect(document.head.querySelectorAll('meta[name="description"]')).toHaveLength(1)
+  })
+
   it("updates the tags in place, never duplicating them, as the visitor moves between pages", () => {
     applyDocumentSeo(document, resolvePageSeo("/")!)
     applyDocumentSeo(document, resolvePageSeo("/schedule")!)
