@@ -200,6 +200,7 @@ class LoadedLedger:
     entries: dict[tuple[str, str], LedgerEntry]
     targets: frozenset[tuple[str, str]]
     unfinished_line: bool = False
+    run_ids: frozenset[str] = frozenset()  # every run the ledger announces
 
 
 class Ledger:
@@ -260,9 +261,9 @@ class Ledger:
     def load(path: Path, *, require_entries: bool = True) -> LoadedLedger:
         """Read and validate a ledger; raises LedgerError for anything that is not one.
 
-        Checked: the first line is a run record; every record has its required fields and a known state; an actual start has a UTC offset; a backfill
-        record names a run announced above it, and an outcome follows its own intent; a rollback record refers to a write recorded above it; every run
-        wrote to the same data. A last line without its newline that is not a complete record is reported (`unfinished_line`), never read."""
+        Checked: the first line is a run record; every record has its required fields and a known state; an actual start has a UTC offset and is written
+        exactly as the backfill writes it; a backfill record names a run announced above it, and an outcome follows its own intent; a rollback record
+        refers to a write recorded above it; every run wrote to the same data. A last line without its newline that is not a complete record is reported (`unfinished_line`), never read."""
         if not path.is_file():
             raise LedgerError("no such ledger file")
         try:
@@ -296,6 +297,8 @@ class Ledger:
             state, run_id = record["state"], record.get("runId")
             if not key[0] or normalize_actual_start(key[1]) is None:
                 raise LedgerError(f"line {number}: no video id, or a start time without a UTC offset")
+            if normalize_actual_start(key[1]) != key[1]:  # stored values are compared as text
+                raise LedgerError(f"line {number}: a start time not written as the backfill writes it, so the file was changed")
             previous = found.get(key)
             if state in BACKFILL_STATES:
                 if run_id not in runs:
@@ -327,7 +330,8 @@ class Ledger:
         if len(targets) > 1:
             raise LedgerError("the ledger mixes runs against different data")
         return LoadedLedger(
-            {key: replace(entry, never_written=set(outcomes[key].values()) == {"rejected"}) for key, entry in found.items()}, targets, unfinished
+            {key: replace(entry, never_written=set(outcomes[key].values()) == {"rejected"}) for key, entry in found.items()}, targets, unfinished,
+            frozenset(runs),
         )
 
     @staticmethod
@@ -355,8 +359,11 @@ def _ledger_record(line: str) -> dict[str, Any] | None:
     return record if all(isinstance(value, str) for value in values) else None
 
 
-def scan_catalog_items(pacer: Pacer, *, page_items: int = SCAN_PAGE_ITEMS, table: Any = None) -> list[dict[str, Any]]:
-    """The planning scan of Video Master (only the planning attributes), paged and paced by the read units each page consumed."""
+def scan_catalog_items(
+    pacer: Pacer, *, page_items: int = SCAN_PAGE_ITEMS, table: Any = None, consistent: bool = False
+) -> list[dict[str, Any]]:
+    """The scan of Video Master (only the planning attributes), paged and paced by the read units each page consumed. `consistent` asks for strongly
+    consistent pages (the rollback's verification, at twice the read units)."""
     if table is None:
         from stores import dynamodb_store
 
@@ -368,6 +375,8 @@ def scan_catalog_items(pacer: Pacer, *, page_items: int = SCAN_PAGE_ITEMS, table
         "Limit": page_items,
         "ReturnConsumedCapacity": "TOTAL",
     }
+    if consistent:
+        kwargs["ConsistentRead"] = True
     items: list[dict[str, Any]] = []
     while True:
         response = table.scan(**kwargs)

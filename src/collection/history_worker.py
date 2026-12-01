@@ -185,6 +185,7 @@ def collect_history_shard(
             if record_starts
             else {}
         )
+        independent_starts = _independent_starts(active_entries, actual_start_by_video)
     else:
         due_ids = set(
             select_due_video_ids(
@@ -217,6 +218,7 @@ def collect_history_shard(
             for video in videos
         ]
         actual_start_by_video = _actual_starts_from_observations(videos) if record_starts else {}
+        independent_starts = _independent_starts(active_entries, actual_start_by_video)
         _persist_observed_starts_to_manifest(manifest_store, shard=shard, active_entries=active_entries, videos=videos, starts=actual_start_by_video)
         rows = sorted(fresh_rows + carried_rows, key=lambda row: row.video_id)
         history_key = history_store.write_daily_shard(collection_date, shard, rows)
@@ -224,11 +226,11 @@ def collect_history_shard(
 
     if video_master_store is not None:
         baselines = _build_scheduler_baselines(
-            fresh_rows, video_master_store=video_master_store, actual_start_by_video=actual_start_by_video
+            fresh_rows, video_master_store=video_master_store, actual_start_by_video=actual_start_by_video, independent_starts=independent_starts
         )
         applied: list[Video] = []
         try:
-            _write_scheduler_updates(baselines, video_master_store=video_master_store, applied=applied)
+            _write_scheduler_updates(baselines, video_master_store=video_master_store, applied=applied, independent_starts=independent_starts)
         except Exception:
             # A retry skips rows already written (their last_checked_at is current), so only this can mirror them. The write error stays the one raised.
             if applied:
@@ -442,6 +444,27 @@ def _actual_starts_from_observations(videos: list[dict]) -> dict[str, str]:
     return starts
 
 
+def _independent_starts(entries: list[ManifestEntry], observed: dict[str, str]) -> dict[str, set[str]]:
+    """videoId -> the starts this writer holds on its own authority: an unmarked copy on the manifest as read, and anything it observed now unless a
+    backfill-marked copy of that very time was already there (that write demonstrably came first)."""
+    independent: dict[str, set[str]] = {}
+    for entry in entries:
+        if entry.actual_start_at and entry.actual_start_backfill_run is None:
+            independent.setdefault(entry.video_id, set()).add(entry.actual_start_at)
+        seen = observed.get(entry.video_id)
+        if seen and not (entry.actual_start_at == seen and entry.actual_start_backfill_run):
+            independent.setdefault(entry.video_id, set()).add(seen)
+    return independent
+
+
+def _without_unprovable_run(video: Video, independent_starts: dict[str, set[str]]) -> Video:
+    """`video` without its backfill run id when this writer also holds that start on its own authority: who wrote it can then no longer be proven, so
+    both stored copies become unmarked and the rollback keeps them for a person to decide."""
+    if video.actual_start_backfill_run and video.actual_start_at in independent_starts.get(video.video_id, ()):
+        return replace(video, actual_start_backfill_run=None)
+    return video
+
+
 def _build_scheduler_updates(
     rows: list[HistoryRow],
     *,
@@ -460,6 +483,7 @@ def _build_scheduler_baselines(
     *,
     video_master_store: VideoMasterStore,
     actual_start_by_video: dict[str, str] | None = None,
+    independent_starts: dict[str, set[str]] | None = None,
 ) -> list[tuple[Video, Video]]:
     """(existing Video Master row, update built from it) per applied row: the pair a conditional write needs to know what the update was based on.
 
@@ -589,7 +613,7 @@ def _build_scheduler_baselines(
             # not keep the stale status and fall out of the "archived" scope).
             live_status=observed_live_status if observed_content_type is not None else existing.live_status,
         )
-        updates.append((existing, update))
+        updates.append((existing, _without_unprovable_run(update, independent_starts or {})))
     return updates
 
 
@@ -610,7 +634,11 @@ def _live_state_can_still_change(existing: Video, update: Video) -> bool:
 
 
 def _write_scheduler_updates(
-    baselines: list[tuple[Video, Video]], *, video_master_store: VideoMasterStore, applied: list[Video] | None = None
+    baselines: list[tuple[Video, Video]],
+    *,
+    video_master_store: VideoMasterStore,
+    applied: list[Video] | None = None,
+    independent_starts: dict[str, set[str]] | None = None,
 ) -> list[Video]:
     """Write each scheduler update and return the ones that were applied (what the manifest must mirror). They are also added to `applied` as they
     land, so a caller still knows them when a later write raises.
@@ -644,13 +672,15 @@ def _write_scheduler_updates(
         applied.extend(plain)
     reread = getattr(video_master_store, "get_video_consistent", None) or video_master_store.get_video
     for existing, update in guarded:
-        written = _put_livestream_update(existing, update, put=guarded_put, reread=reread)
+        written = _put_livestream_update(existing, update, put=guarded_put, reread=reread, independent_starts=independent_starts)
         if written is not None:
             applied.append(written)
     return applied
 
 
-def _put_livestream_update(existing: Video, update: Video, *, put, reread) -> Video | None:
+def _put_livestream_update(
+    existing: Video, update: Video, *, put, reread, independent_starts: dict[str, set[str]] | None = None
+) -> Video | None:
     """Conditionally put one livestream update; on a collision keep the other writer's live state and apply everything else.
 
     `existing` is the row the update was built from. The put only lands if that row's liveStatus (and, when it had none, its absent actualStartAt) is
@@ -667,7 +697,7 @@ def _put_livestream_update(existing: Video, update: Video, *, put, reread) -> Vi
         if fresh is None:
             print(f"Warning: {update.video_id!r} was removed from Video Master during the scheduler-state write; skipping")
             return None
-        candidate = _on_top_of_stored_live_state(update, fresh)
+        candidate = _without_unprovable_run(_on_top_of_stored_live_state(update, fresh), independent_starts or {})
         baseline = fresh
     print(f"Warning: {update.video_id!r} kept changing during the scheduler-state write; left for the next observation")
     return None

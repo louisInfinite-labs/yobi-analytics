@@ -505,6 +505,8 @@ def set_video_live_status(video_id: str, live_status: str, actual_start_at: str 
 
     `actual_start_at` (F37, a normalized UTC instant, see tracking.video_master.normalize_actual_start) rides in this SAME UpdateItem -- no extra write --
     and only fills a missing `actualStartAt` (`if_not_exists`): a stored start is never replaced, and a call without one never touches the attribute.
+    When the stored start is this very time, the same write drops any backfill run id beside it: two writers now hold it, so the rollback can no longer
+    prove it is the backfill's and keeps it. Only a stored start that differs costs a second request.
 
     The livestream-completion-lifecycle job's targeted write for a status transition that happens AFTER initial
     classification (upcoming -> live -> completed), unlike set_video_classification above which only ever fills a
@@ -518,23 +520,33 @@ def set_video_live_status(video_id: str, live_status: str, actual_start_at: str 
     names = {"#videoId": "videoId", "#contentType": "contentType", "#liveStatus": "liveStatus"}
     values: dict[str, Any] = {":live": "live", ":liveStatus": live_status}
     update = "SET #liveStatus = :liveStatus"
+    condition = "attribute_exists(#videoId) AND #contentType = :live"
+    attempts = []
     if actual_start_at is not None:
         names["#actualStartAt"] = "actualStartAt"
         values[":start"] = actual_start_at
+        # First the usual case: no start yet, or this very one.
+        attempts.append((
+            update + ", #actualStartAt = :start REMOVE #run",
+            condition + " AND (attribute_not_exists(#actualStartAt) OR #actualStartAt = :start)",
+            {**names, "#run": ACTUAL_START_BACKFILL_RUN_ATTR},
+        ))
         update += ", #actualStartAt = if_not_exists(#actualStartAt, :start)"
-    try:
-        table.update_item(
-            Key={"videoId": video_id},
-            UpdateExpression=update,
-            ConditionExpression="attribute_exists(#videoId) AND #contentType = :live",
-            ExpressionAttributeNames=names,
-            ExpressionAttributeValues=values,
-        )
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            return False
-        raise VideoMasterError(f"Failed to set live status in {VIDEO_MASTER_TABLE}: {exc}") from exc
-    return True
+    attempts.append((update, condition, names))
+    for expression, guard, expression_names in attempts:
+        try:
+            table.update_item(
+                Key={"videoId": video_id},
+                UpdateExpression=expression,
+                ConditionExpression=guard,
+                ExpressionAttributeNames=expression_names,
+                ExpressionAttributeValues=values,
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise VideoMasterError(f"Failed to set live status in {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return False
 
 
 def set_video_short(video_id: str) -> bool:

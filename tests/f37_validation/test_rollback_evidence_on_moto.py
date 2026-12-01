@@ -4,17 +4,21 @@ evidence is missing."""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
+from botocore.client import BaseClient
 
 from scripts.backfill import backfill_video_actual_start as backfill
 from scripts.backfill import rollback_video_actual_start as rollback
 from scripts.backfill.backfill_video_actual_start import Ledger, LedgerError
 from stores import dynamodb_store
+from stores.history_store import shard_for_video
 from tests.f37_validation.pipeline_env import BUCKET
 from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa: F401  (the fixture and its helpers)
-    IDS, START, _backfill, _everything, _items, _rollback, world,
+    IDS, RAW_START, START, _backfill, _everything, _items, _rollback, _store, world,
 )
+from tracking.tracking_manifest import S3TrackingManifestStore, patch_shard
 
 MODES = ([], ["--reconcile"], ["--verify"], ["--execute", "--yes"])
 TABLE = dynamodb_store.VIDEO_MASTER_TABLE
@@ -189,3 +193,132 @@ def test_each_run_announces_itself_and_its_data_before_it_writes(world, tmp_path
     assert len(runs) == 2 and records[0] == runs[0] and len({r["runId"] for r in runs}) == 2
     assert {(r["historyBucket"], r["videoMasterTable"], r["ledger"], r["schema"]) for r in runs} == {(BUCKET, TABLE, "f37-actual-start", 1)}
     assert Ledger.load(tmp_path / "ledger.jsonl").targets == {(BUCKET, TABLE)}
+
+
+# --- evidence that is only partly there --------------------------------------------------------------------------------------------------------
+
+
+def _marked() -> set[str]:
+    """Videos whose Video Master start still carries a backfill run id."""
+    return {v for v, item in _items().items() if item.get("actualStartAt") and item.get("actualStartBackfillRun")}
+
+
+def _command(path, *mode: str) -> int:
+    """Exit code of one rollback command."""
+    return rollback.main([*_args(path), *mode])
+
+
+@pytest.mark.parametrize("cut", ["after a complete line", "inside a line"])
+def test_a_ledger_missing_its_end_is_never_verified(world, tmp_path, capsys, cut):
+    """An older copy or a cut-off file lists only some of its run's writes: the others are found in the stored data."""
+    _backfill(world, tmp_path, batch_size=1, max_batches=100)
+    lines = (tmp_path / "ledger.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
+    short = tmp_path / "short.jsonl"
+    short.write_text("".join(lines[:9]) + ("" if cut == "after a complete line" else lines[9][:20]), encoding="utf-8", newline="")
+
+    _command(short, "--execute", "--yes")  # removes what it lists, and repairs an unfinished line
+    capsys.readouterr()
+
+    assert _command(short, "--verify") == 1
+    assert "lines are missing" in capsys.readouterr().out and _marked()
+    run = Ledger.load(short).run_ids
+    assert _command(short, "--verify", "--other-run", *run) == 2  # its own run cannot be excused
+
+    assert _command(tmp_path / "ledger.jsonl", "--execute", "--yes") == 0
+    assert _command(tmp_path / "ledger.jsonl", "--verify") == 0 and _command(short, "--verify") == 0 and not _marked()
+
+
+def test_a_copy_taken_before_a_later_run_needs_that_run_rolled_back_or_named(world, tmp_path, capsys):
+    """Values of a run the file does not know block verification until the operator says they are meant to stay."""
+    _backfill(world, tmp_path, batch_size=1, max_batches=3)
+    older = tmp_path / "older.jsonl"
+    older.write_bytes((tmp_path / "ledger.jsonl").read_bytes())
+    _backfill(world, tmp_path, batch_size=1, max_batches=100)
+    [later] = Ledger.load(tmp_path / "ledger.jsonl").run_ids - Ledger.load(older).run_ids
+    assert _command(older, "--execute", "--yes") == 0
+    capsys.readouterr()
+
+    assert _command(older, "--verify") == 1
+    assert f"--other-run {later}" in capsys.readouterr().out
+    assert _command(older, "--verify", "--other-run", "not-that-run") == 1
+    assert _command(older, "--verify", "--other-run", later) == 0
+    assert _marked()  # accepted as staying, not removed
+
+
+@pytest.mark.parametrize("mode", [["--execute", "--yes"], ["--reconcile"], []])
+def test_other_run_is_only_a_verification_option(world, tmp_path, mode):
+    """It never changes what is removed."""
+    _backfill(world, tmp_path)
+    before = _everything(world)
+    assert _command(tmp_path / "ledger.jsonl", *mode, "--other-run", "x") == 2 and _everything(world) == before
+
+
+def test_a_marked_value_left_only_on_the_manifest_of_an_unlisted_video_is_found(world, tmp_path, capsys):
+    """The manifest is scanned too: every shard, not only the ones the ledger's videos fall in."""
+    _backfill(world, tmp_path)
+    run = _items()["ls-000"]["actualStartBackfillRun"]
+    assert _command(tmp_path / "ledger.jsonl", "--execute", "--yes") == 0
+    patch_shard(_store(world), shard_for_video("upload"), lambda entries: [
+        replace(e, actual_start_at=START, actual_start_backfill_run=run) if e.video_id == "upload" else e for e in entries])
+    capsys.readouterr()
+
+    assert _command(tmp_path / "ledger.jsonl", "--verify") == 1 and "upload" in capsys.readouterr().out
+
+
+def test_a_run_id_without_a_start_is_not_a_stored_value(world, tmp_path):
+    """Only values count."""
+    _backfill(world, tmp_path)
+    assert _command(tmp_path / "ledger.jsonl", "--execute", "--yes") == 0
+    dynamodb_store.upsert_videos([replace(dynamodb_store.get_video("upload"), actual_start_backfill_run="leftover")])
+    assert _command(tmp_path / "ledger.jsonl", "--verify") == 0
+
+
+@pytest.mark.parametrize("part", ["video master scan", "a manifest shard the ledger does not touch"])
+def test_verification_refuses_when_the_stored_values_cannot_all_be_scanned(world, tmp_path, monkeypatch, capsys, part):
+    """An incomplete scan is no scan."""
+    _backfill(world, tmp_path, batch_size=1, max_batches=1)
+    assert _command(tmp_path / "ledger.jsonl", "--execute", "--yes") == 0
+    capsys.readouterr()
+
+    def unreadable(*args, **kwargs):
+        """The read fails."""
+        raise RuntimeError("throttled")
+
+    if part == "video master scan":
+        monkeypatch.setattr(rollback, "scan_catalog_items", unreadable)
+    else:
+        used = {shard_for_video(e.video_id) for e in rollback.planned_entries(tmp_path / "ledger.jsonl")}
+        real = S3TrackingManifestStore.read_shard_for_patch
+        monkeypatch.setattr(S3TrackingManifestStore, "read_shard_for_patch",
+                            lambda store, shard: real(store, shard) if shard in used else unreadable())
+
+    assert _command(tmp_path / "ledger.jsonl", "--verify") == 1
+    assert "could not all be scanned" in capsys.readouterr().out
+
+
+def test_the_verification_scan_is_strongly_consistent(world, tmp_path, monkeypatch):
+    """A value put back moments earlier must not be missed."""
+    _backfill(world, tmp_path)
+    assert _command(tmp_path / "ledger.jsonl", "--execute", "--yes") == 0
+    scans = []
+    real = BaseClient._make_api_call
+
+    def record(client, operation, params):
+        """Note every Scan's consistency."""
+        if operation == "Scan":
+            scans.append(params.get("ConsistentRead"))
+        return real(client, operation, params)
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", record)
+    assert _command(tmp_path / "ledger.jsonl", "--verify") == 0 and scans and all(value is True for value in scans)
+
+
+def test_a_start_not_written_as_the_backfill_writes_it_is_refused(world, tmp_path):
+    """The same instant in another spelling would match no stored value, so a changed file is not evidence."""
+    _backfill(world, tmp_path)
+    path = tmp_path / "ledger.jsonl"
+    path.write_text(path.read_text(encoding="utf-8").replace(START, RAW_START), encoding="utf-8")
+    before = _everything(world)
+    for mode in (["--execute", "--yes"], ["--verify"], ["--reconcile"], []):
+        assert _command(path, *mode) == 2
+    assert _everything(world) == before

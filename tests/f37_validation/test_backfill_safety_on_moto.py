@@ -246,18 +246,23 @@ def test_rollback_removes_exactly_what_was_written_and_is_idempotent(world, tmp_
     assert "removed: 0" in capsys.readouterr().out and _master() == before_master
 
 
-def test_rollback_keeps_a_value_that_changed_since(world, tmp_path):
-    """Another job's later value is not removed, in Video Master or in the manifest."""
+@pytest.mark.parametrize("keeps_run_id", [False, True])
+def test_rollback_keeps_a_value_that_changed_since(world, tmp_path, keeps_run_id):
+    """Another job's later value is not removed, in Video Master or in the manifest. If it still sits beside this ledger's run id, it is also listed
+    for review instead of being counted as gone."""
     _run(world, tmp_path)
     newer = "2024-03-14T17:00:00+00:00"
     video = dynamodb_store.get_video(IDS[0])
     from dataclasses import replace
 
-    dynamodb_store.upsert_videos([replace(video, actual_start_at=newer)])
+    changed = replace(video, actual_start_at=newer, actual_start_backfill_run=video.actual_start_backfill_run if keeps_run_id else None)
+    dynamodb_store.upsert_videos([changed])
     publish_manifest_from_master(world)
     entries = rollback.planned_entries(tmp_path / "ledger.jsonl")
     summary = rollback.run_rollback(entries, manifest_store=S3TrackingManifestStore(BUCKET, s3_client=world))
-    assert (summary["removed"], summary["alreadyGone"], summary["failed"]) == (len(IDS) - 1, 1, 0)
+    assert (summary["removed"], summary["alreadyGone"], summary["unproven"], summary["failed"]) == (
+        len(IDS) - 1, int(not keeps_run_id), int(keeps_run_id), 0)
+    assert summary["status"].startswith("NEEDS REVIEW" if keeps_run_id else "COMPLETE")
     assert _master()[IDS[0]] == newer == _manifest(world)[IDS[0]]
     assert all(_master()[video_id] is None and _manifest(world)[video_id] is None for video_id in IDS[1:])
 

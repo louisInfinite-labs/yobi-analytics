@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import boto3
 import pytest
+from botocore.client import BaseClient
 from moto import mock_aws
 
 from stores.dynamodb_store import CREATOR_ID_INDEX, VIDEO_MASTER_TABLE, set_video_live_status, upsert_videos
@@ -80,3 +81,34 @@ def test_a_record_without_the_field_still_completes_and_an_upload_is_never_touch
     upsert_videos([Video(video_id="u1", creator_id="c1", title="Upload", published_at="2026-10-14T16:10:00+00:00", content_type="upload")])
     assert set_video_live_status("u1", "completed", START) is False
     assert "actualStartAt" not in table.get_item(Key={"videoId": "u1"})["Item"]
+
+
+@pytest.mark.parametrize("reported, run_kept", [(START, False), ("2026-10-14T15:30:00+00:00", True), (None, True)])
+def test_a_completion_ends_the_backfill_s_proof_only_for_the_very_time_it_reports(table, reported, run_kept):
+    """Two writers holding one time cannot be told apart, so its run id goes; another time, or none, says nothing about who wrote the stored one."""
+    _store(actual_start_at=START, actual_start_backfill_run="run-1")
+
+    assert set_video_live_status("v1", "completed", reported) is True
+
+    item = _item(table)
+    assert (item["liveStatus"], item["actualStartAt"], item.get("actualStartBackfillRun")) == ("completed", START, "run-1" if run_kept else None)
+
+
+def test_a_completion_with_a_start_costs_a_second_request_only_when_another_time_is_stored(table, monkeypatch):
+    """The usual completion stays one UpdateItem."""
+    calls = []
+    real = BaseClient._make_api_call
+
+    def record(client, operation, params):
+        """Note every request."""
+        calls.append(operation)
+        return real(client, operation, params)
+
+    _store()
+    monkeypatch.setattr(BaseClient, "_make_api_call", record)
+    for expected, start in ((1, START), (1, START), (2, "2026-10-14T15:30:00+00:00"), (1, None)):
+        calls.clear()
+        assert set_video_live_status("v1", "completed", start) is True
+        assert calls == ["UpdateItem"] * expected
+    calls.clear()
+    assert set_video_live_status("absent", "completed", START) is False and calls == ["UpdateItem"] * 2

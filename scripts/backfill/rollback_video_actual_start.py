@@ -1,31 +1,36 @@
 """Undo the F37 actual-start backfill: remove exactly the `actualStartAt` values the backfill's own writes stored, and nothing else.
 
 Proof of ownership. Every backfill write stores, in the same UpdateItem, the start and `actualStartBackfillRun` (that run's id), and the ledger records
-the id BEFORE the write. Writers carry the id along with the start, into the tracking manifest too. A stored copy belongs to the backfill only when it
-carries a run id of this ledger. The time itself proves nothing: the history worker or the completion lifecycle can store the identical time. A copy
-without proof is NEVER removed or overwritten, and there is no option that does.
+the id BEFORE the write. Writers carry the id along with the start, into the tracking manifest too; a history writer that also holds the identical time
+on its own authority (its own observation, or an unmarked copy) drops the id. A stored copy belongs to the backfill only when it carries a run id of
+this ledger AND holds the time the ledger records. The time alone proves nothing: the history worker or the completion lifecycle can store the identical
+time. A copy without that proof is NEVER removed or overwritten, and there is no option that does.
 
 Each (videoId, value) is looked at in two places, Video Master (strongly consistent read) and the tracking manifest:
 
 | The copy | Result |
 |---|---|
 | the value with a run id of this ledger | removed (value and id, conditional on both), whatever the ledger recorded: written, failed, rejected or nothing |
+| another value with a run id of this ledger | ambiguous: left, listed for review (someone changed the value or the file) |
 | the value with another run's id | left: that run's ledger owns it (`otherRun`) |
 | the value without an id, and every run of this ledger recorded that its write was refused | left, not this ledger's (`independent`) |
 | the value without an id, in any other case | ambiguous: left, listed for review (`unproven`; `reobserved` after an earlier rollback) |
-| the value without an id that an operator accepted with --accept-kept | left (`kept`) |
-| absent, or another value | nothing to do |
+| an ambiguous copy that an operator accepted with --accept-kept | left (`kept`) |
+| absent, or another value without this ledger's id | nothing to do |
 
 Ambiguous copies are resolved by a person: check them, then list the ones that stay in a file and record that with --accept-kept. Nothing is deleted by
-that; a copy that carries this ledger's run id is still removed by --execute whatever was accepted.
+that; a copy with the recorded value and this ledger's run id is still removed by --execute whatever was accepted.
 
 Progress is recorded in the same ledger ("removing" before a change, "rolledBack" after it), so a stopped or failed run is finished by running it again,
 and running it again changes nothing more.
 
 --verify (read only) is the only thing that finishes a rollback. It succeeds only if the file is a valid ledger of this bucket and table with an
-unbroken last line, every entry has a recorded rollback or acceptance, nothing of this ledger is still stored and nothing is ambiguous. An --execute run
-is never final by itself: a history worker that read an item before its removal can store the value and id again, so run --verify after the next daily
-pipeline, and repeat --execute and --verify until it reports VERIFIED. A ledger covers only its own runs: verify every ledger used.
+unbroken last line, every entry has a recorded rollback or acceptance, nothing of this ledger is still stored and nothing is ambiguous. It also scans
+all of Video Master and every manifest shard for values carrying any backfill run id: one of this ledger's runs on a video the ledger does not list
+means lines are missing; a run the ledger does not know means this file is not all the evidence (roll back and verify that run's ledger, or, if its values
+are meant to stay, name it with --other-run). An --execute run is never final by itself: a history worker that read an item before its removal can store
+the value and id again, so run --verify after the next daily pipeline, and repeat --execute and --verify until it reports VERIFIED. A ledger covers only
+its own runs: verify every ledger used. Not detectable: a value that has lost its run id AND whose ledger lines are gone.
 
 What it does not undo: ranking results already built (the next daily reducer run rebuilds them), and starts a switched-on writer function observes
 itself (switch the writers off first if the field must stay absent). Run it while no backfill is running and outside the daily pipeline. Last resort for
@@ -63,8 +68,9 @@ from scripts.backfill.backfill_video_actual_start import (  # noqa: E402
     LedgerEntry,
     LedgerError,
     Pacer,
+    scan_catalog_items,
 )
-from stores.history_store import shard_for_video  # noqa: E402
+from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video  # noqa: E402
 from tracking.tracking_manifest import ManifestEntry, patch_shard  # noqa: E402
 from tracking.video_master import ACTUAL_START_BACKFILL_RUN_ATTR  # noqa: E402
 
@@ -149,9 +155,12 @@ def remove_actual_start(video_id: str, value: str, run_id: str, *, table: Any = 
 
 
 def _ownership(entry: LedgerEntry, copy: StoredStart) -> str:
-    """Whose this stored copy is, as far as it can be established: "absent", "owned", "other" or "unmarked"."""
-    if copy.value != entry.actual_start_at:
+    """Whose this stored copy is, as far as it can be established: "absent", "owned", "other", "unmarked" or "changed" (this ledger's run id beside
+    another value)."""
+    if copy.value is None:
         return "absent"
+    if copy.value != entry.actual_start_at:
+        return "changed" if copy.run_id in entry.run_ids else "absent"
     if copy.run_id is None:
         return "unmarked"
     return "owned" if copy.run_id in entry.run_ids else "other"
@@ -162,15 +171,16 @@ def decide(entry: LedgerEntry, master: StoredStart, manifest: StoredStart) -> De
     kinds = {"videoMaster": _ownership(entry, master), "manifest": _ownership(entry, manifest)}
     remove_master, clear_manifest = kinds["videoMaster"] == "owned", kinds["manifest"] == "owned"
     unmarked = tuple(place for place, kind in kinds.items() if kind == "unmarked")
-    ambiguous = () if entry.never_written or entry.kept else unmarked
+    changed = tuple(place for place, kind in kinds.items() if kind == "changed")
+    ambiguous = () if entry.kept else changed + (() if entry.never_written else unmarked)
     changes = remove_master or clear_manifest
     rolled_back = entry.state == STATE_ROLLED_BACK
     if changes:
         outcome = "removed" if remove_master else "alreadyRolledBack" if rolled_back else "alreadyGone"
     elif ambiguous:
         outcome = "reobserved" if rolled_back else "unproven"
-    elif unmarked:
-        outcome = "independent" if entry.never_written else "kept"
+    elif unmarked or changed:
+        outcome = "independent" if entry.never_written and not changed else "kept"
     elif "other" in kinds.values():
         outcome = "otherRun"
     elif rolled_back:
@@ -228,11 +238,13 @@ def run_rollback(
             except Exception as exc:
                 failed(entry.video_id, "read", exc)
                 continue
-            decision = decide(entry, stored, manifest.get(entry.video_id, StoredStart()))
+            copy = manifest.get(entry.video_id, StoredStart())
+            decision = decide(entry, stored, copy)
             decided.append((entry, stored, decision))
             if decision.ambiguous:
+                in_master = "videoMaster" in decision.ambiguous
                 unproven.append({"videoId": entry.video_id, "actualStartAt": entry.actual_start_at, "ledgerState": entry.state,
-                                 "storedIn": "videoMaster" if "videoMaster" in decision.ambiguous else "manifestOnly"})
+                                 "storedValue": (stored if in_master else copy).value, "storedIn": "videoMaster" if in_master else "manifestOnly"})
         if not execute:
             outcomes.update(decision.outcome for _entry, _stored, decision in decided)
             summary["pendingChanges"] += sum(d.remove_master or d.clear_manifest for _entry, _stored, d in decided)
@@ -314,6 +326,43 @@ def verification_gaps(summary: dict[str, Any], entries: Iterable[LedgerEntry], *
     return reasons
 
 
+def stored_marked_copies(manifest_store: Any, *, read_pacer: Pacer, table: Any = None) -> list[tuple[str, str, str]]:
+    """(videoId, run id, where) for every stored start that carries a backfill run id, from the whole of Video Master (strongly consistent) and every
+    manifest shard. Read only; raises when any part cannot be read, so an incomplete answer is never returned."""
+    found = [(item["videoId"], item[ACTUAL_START_BACKFILL_RUN_ATTR], "videoMaster")
+             for item in scan_catalog_items(read_pacer, table=table, consistent=True)
+             if item.get("actualStartAt") and item.get(ACTUAL_START_BACKFILL_RUN_ATTR)]
+    for shard in range(HISTORY_SHARD_COUNT):
+        found += [(entry.video_id, entry.actual_start_backfill_run, "manifest")
+                  for entry in manifest_store.read_shard_for_patch(shard)[0]
+                  if entry.actual_start_at and entry.actual_start_backfill_run]
+    return found
+
+
+def uncovered_copies(
+    copies: Iterable[tuple[str, str, str]], entries: Iterable[LedgerEntry], ledger_runs: frozenset[str], other_runs: frozenset[str] = frozenset()
+) -> list[str]:
+    """Why the stored marked values show that this ledger is not all the evidence; empty when they do not. `other_runs`: runs of other ledgers whose
+    values the operator says stay."""
+    listed = {(entry.video_id, run_id) for entry in entries for run_id in entry.run_ids}
+    unlisted: set[str] = set()
+    unknown: dict[str, set[str]] = {}
+    for video_id, run_id, _where in copies:
+        if run_id in ledger_runs:
+            if (video_id, run_id) not in listed:
+                unlisted.add(video_id)
+        elif run_id not in other_runs:
+            unknown.setdefault(run_id, set()).add(video_id)
+    reasons = []
+    if unlisted:
+        reasons.append(f"{len(unlisted)} video(s) carry a run id of this ledger but are not listed for it, so lines are missing from this file (an "
+                       f"older copy, or a cut-off end): find the complete ledger. For example: {sorted(unlisted)[:5]}")
+    for run_id, videos in sorted(unknown.items()):
+        reasons.append(f"{len(videos)} video(s) carry run {run_id}, which this ledger does not know: roll back and verify that run's ledger, or, if "
+                       f"those values are meant to stay, add --other-run {run_id}")
+    return reasons
+
+
 def accept_kept(
     entries: list[LedgerEntry], accepted: Any, *, manifest_store: Any, ledger: Ledger, read: Callable[[str], StoredStart] = read_start,
     read_pacer: Pacer | None = None,
@@ -342,7 +391,8 @@ def _print_summary(summary: dict[str, Any], *, listed: int = 20) -> None:
         if key not in ("unprovenVideos", "notVerifiedReasons"):
             print(f"{key}: {value}")
     for item in summary["unprovenVideos"][:listed]:
-        print(f"  unproven {item['videoId']} {item['actualStartAt']} (ledger: {item['ledgerState']}, in {item['storedIn']})")
+        differs = f", stored value {item['storedValue']}" if item["storedValue"] != item["actualStartAt"] else ""
+        print(f"  unproven {item['videoId']} {item['actualStartAt']} (ledger: {item['ledgerState']}, in {item['storedIn']}{differs})")
     if len(summary["unprovenVideos"]) > listed:
         print(f"  ... {len(summary['unprovenVideos']) - listed} more (see --report-file)")
 
@@ -356,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify", action="store_true", help="Read only. Succeed only when this ledger's rollback is complete and nothing is ambiguous.")
     parser.add_argument("--accept-kept", metavar="FILE",
                         help="JSON list of {videoId, actualStartAt} you reviewed: record that these ambiguous values stay. Writes only the ledger.")
+    parser.add_argument("--other-run", action="append", default=[], metavar="RUN_ID",
+                        help="With --verify: a run of another ledger whose stored values are meant to stay. Repeat for each.")
     parser.add_argument("--yes", action="store_true", help="Required with --execute and --accept-kept.")
     parser.add_argument("--report-file", help="Write the summary, with every ambiguous video, as JSON to this file.")
     parser.add_argument("--max-writes-per-second", type=float, default=DEFAULT_MAX_WRITES_PER_SECOND, help="Video Master write pace.")
@@ -372,6 +424,9 @@ def main(argv: list[str] | None = None) -> int:
     if (args.execute or accepting) and not args.yes:
         print("Refusing to write without --yes (nothing was written).")
         return 2
+    if args.other_run and not args.verify:
+        print("--other-run is only used with --verify (nothing was written).")
+        return 2
     reads = args.reconcile or args.verify or accepting
     bucket_name = os.environ.get("YOBI_HISTORY_BUCKET")
     if (args.execute or reads) and not bucket_name:
@@ -384,6 +439,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"The ledger cannot be used ({exc}); nothing was written.")
         return 2
     entries = [entry for _key, entry in sorted(loaded.entries.items())]
+    own = sorted(set(args.other_run) & loaded.run_ids)
+    if own:
+        print(f"--other-run names a run of this ledger ({', '.join(own)}); nothing was read or written.")
+        return 2
     if args.execute or reads:
         from stores.dynamodb_store import VIDEO_MASTER_TABLE
 
@@ -426,6 +485,12 @@ def main(argv: list[str] | None = None) -> int:
     clean = summary["status"] == STATUS_COMPLETE
     if args.verify:
         reasons = verification_gaps(summary, entries, unfinished_line=loaded.unfinished_line)
+        try:
+            copies = stored_marked_copies(manifest_store, read_pacer=Pacer(args.max_reads_per_second))
+            reasons += uncovered_copies(copies, entries, loaded.run_ids, frozenset(args.other_run))
+        except Exception as exc:  # without the whole picture nothing is verified
+            reasons.append(f"the stored values could not all be scanned ({type(exc).__name__}): run --verify again")
+        summary["otherRunsAccepted"] = sorted(set(args.other_run))
         clean = not reasons
         summary["status"] = STATUS_VERIFIED if clean else STATUS_NOT_VERIFIED
         summary["notVerifiedReasons"] = reasons

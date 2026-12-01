@@ -5,6 +5,7 @@ needs a person to resolve what cannot be attributed."""
 from __future__ import annotations
 
 import json
+import types
 from dataclasses import replace
 
 import pytest
@@ -311,7 +312,8 @@ def test_the_history_worker_patch_mirrors_the_proof_in_both_directions(world, tm
     if switch:
         monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", switch)
 
-    run_daily_shards(world, monkeypatch, {TARGET: OBSERVED, IDS[1]: OBSERVED}, yesterday_in_tokyo())
+    no_start = {k: v for k, v in OBSERVED.items() if k != "actualStartTime"}
+    run_daily_shards(world, monkeypatch, {TARGET: no_start, IDS[1]: OBSERVED}, yesterday_in_tokyo())
 
     run = _items()[TARGET]["actualStartBackfillRun"]
     assert (_entries(world).actual_start_at, _entries(world).actual_start_backfill_run) == (START, run)
@@ -377,3 +379,147 @@ def test_a_full_publish_of_an_unmarked_value_stays_unmarked_and_is_never_cleared
         assert _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
 
     assert _unmarked() and _entries(world).actual_start_at == START
+
+
+# --- a history writer that holds the identical time on its own authority ----------------------------------------------------------------------
+
+
+def _store_that_runs_first(method: str, action):
+    """The real Video Master store (so the guarded put is used) that runs `action` once, just before the named call."""
+    store = types.SimpleNamespace(**{name: getattr(dynamodb_store, name) for name in dir(dynamodb_store) if not name.startswith("__")})
+    pending = [action]
+
+    def hooked(*args, **kwargs):
+        """Run the other writer once, then the real call."""
+        if pending:
+            pending.pop()()
+        return getattr(dynamodb_store, method)(*args, **kwargs)
+
+    setattr(store, method, hooked)
+    return store
+
+
+def _assert_preserved_and_ambiguous(world, tmp_path) -> None:
+    """Both copies hold the time without a run id; the rollback keeps them, reports them and verifies only after a person accepted them."""
+    assert _unmarked() and (_entries(world).actual_start_at, _entries(world).actual_start_backfill_run) == (START, None)
+    assert _run(tmp_path, "--execute", "--yes") == 1 and _run(tmp_path, "--verify") == 1
+    assert _unmarked() and _entries(world).actual_start_at == START
+    assert _accept(tmp_path, TARGET) == 0 and _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+    assert _unmarked() and _entries(world).actual_start_at == START
+
+
+@pytest.mark.parametrize("moment", ["get_video", "put_video_if_live_state_unchanged"])
+def test_a_start_the_history_worker_observed_before_the_backfill_wrote_it_is_preserved(world, tmp_path, monkeypatch, moment):
+    """The worker observes the time and saves it on the manifest; the backfill's write lands before the worker's read, or between its read and its
+    guarded put. Two writers now hold the time, so the worker stores it without a run id and nothing is removed."""
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", "true")
+    seen = []
+
+    def backfill_now():
+        """The backfill, after the worker's observation is already on the manifest."""
+        seen.append((_entries(world).actual_start_at, _entries(world).actual_start_backfill_run))
+        _backfill(world, tmp_path)
+
+    run_daily_shards(world, monkeypatch, {TARGET: OBSERVED}, yesterday_in_tokyo(),
+                     video_master_store=_store_that_runs_first(moment, backfill_now))
+
+    assert seen == [(START, None)]
+    _assert_preserved_and_ambiguous(world, tmp_path)
+
+
+class _DiesAtVideoMaster:
+    """The shard's observation and history are written; the process disappears before Video Master."""
+
+    get_video = staticmethod(dynamodb_store.get_video)
+    get_videos = staticmethod(dynamodb_store.get_videos)
+
+    def upsert_videos(self, videos):
+        """Disappear."""
+        raise RuntimeError("process died")
+
+
+@pytest.mark.parametrize("retry_switch", ["true", None])
+def test_a_retry_keeps_the_start_the_first_attempt_observed_even_after_the_backfill_wrote_it(world, tmp_path, monkeypatch, retry_switch):
+    """The first attempt saved its observation and died; the backfill then wrote Video Master (its mirror leaves the existing manifest copy). The
+    retry, with the switch on or off, never puts the backfill's run id on the worker's copy."""
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", "true")
+    day = yesterday_in_tokyo()
+    with pytest.raises(RuntimeError):
+        run_daily_shards(world, monkeypatch, {TARGET: OBSERVED}, day, video_master_store=_DiesAtVideoMaster())
+    _backfill(world, tmp_path)
+    assert _items()[TARGET]["actualStartBackfillRun"] and _entries(world).actual_start_backfill_run is None
+    if retry_switch is None:
+        monkeypatch.delenv("YOBI_ACTUAL_START_WRITES")
+
+    run_daily_shards(world, monkeypatch, {TARGET: OBSERVED}, day)
+
+    _assert_preserved_and_ambiguous(world, tmp_path)
+
+
+def test_a_rollback_before_the_worker_runs_again_keeps_the_worker_s_manifest_copy(world, tmp_path, monkeypatch):
+    """Same start of events, rollback first: Video Master's copy is provably the backfill's write and goes; the worker's copy stays for review."""
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", "true")
+    with pytest.raises(RuntimeError):
+        run_daily_shards(world, monkeypatch, {TARGET: OBSERVED}, yesterday_in_tokyo(), video_master_store=_DiesAtVideoMaster())
+    _backfill(world, tmp_path)
+
+    assert _run(tmp_path, "--execute", "--yes") == 1
+
+    assert _items()[TARGET].get("actualStartAt") is None
+    assert (_entries(world).actual_start_at, _entries(world).actual_start_backfill_run) == (START, None)
+
+
+@pytest.mark.parametrize("observed", [RAW_START, "2024-03-14T17:00:00Z"])
+def test_an_observation_that_proves_nothing_new_leaves_the_backfill_value_removable(world, tmp_path, monkeypatch, observed):
+    """The backfill's copy was visible before the worker observed the same time (that write came first), or the worker observed another time: the
+    stored value keeps its proof and the rollback removes it. A wrong backfill value therefore stays removable."""
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", "true")
+    _backfill(world, tmp_path)
+
+    run_daily_shards(world, monkeypatch, {TARGET: {**OBSERVED, "actualStartTime": observed}}, yesterday_in_tokyo())
+
+    assert _items()[TARGET]["actualStartBackfillRun"] == _entries(world).actual_start_backfill_run is not None
+    assert _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+    assert _items()[TARGET].get("actualStartAt") is None and _entries(world).actual_start_at is None
+
+
+def test_a_different_observed_time_leaves_a_value_the_manifest_lacked_removable(world, tmp_path, monkeypatch):
+    """The manifest held nothing and the worker observed another time than the one stored: only the backfill holds the stored time."""
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", "true")
+    _backfill(world, tmp_path)
+    _set_manifest(world, TARGET, None, None)
+
+    run_daily_shards(world, monkeypatch, {TARGET: {**OBSERVED, "actualStartTime": "2024-03-14T17:00:00Z"}}, yesterday_in_tokyo())
+
+    assert _items()[TARGET]["actualStartBackfillRun"]
+    assert _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+    assert _items()[TARGET].get("actualStartAt") is None
+
+
+def test_a_completion_observing_the_same_start_preserves_it(world, tmp_path):
+    """The completion lifecycle reports the time the backfill already stored: Video Master loses the run id and the value stays."""
+    _backfill(world, tmp_path)
+
+    assert dynamodb_store.set_video_live_status(TARGET, "completed", START)
+
+    assert _unmarked()
+    assert _run(tmp_path, "--execute", "--yes") == 1 and _run(tmp_path, "--verify") == 1
+    assert _unmarked()
+    assert _accept(tmp_path, TARGET) == 0 and _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+
+
+def test_a_value_changed_beside_this_ledger_s_run_id_is_preserved_and_blocks_verification(world, tmp_path, capsys):
+    """Another time under the backfill's run id: not what the ledger records, so not removed, and not reported as done either."""
+    _backfill(world, tmp_path)
+    run = _items()[TARGET]["actualStartBackfillRun"]
+    changed = "2024-03-14T17:00:00+00:00"
+    dynamodb_store.upsert_videos([replace(dynamodb_store.get_video(TARGET), actual_start_at=changed)])
+
+    assert _run(tmp_path, "--execute", "--yes") == 1
+    assert f"stored value {changed}" in capsys.readouterr().out
+    assert _run(tmp_path, "--verify") == 1
+    assert (_items()[TARGET]["actualStartAt"], _items()[TARGET]["actualStartBackfillRun"]) == (changed, run)
+    assert _entries(world).actual_start_at is None  # the manifest still held the recorded value with the run id: that one was the backfill's
+
+    assert _accept(tmp_path, TARGET) == 0 and _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+    assert _items()[TARGET]["actualStartAt"] == changed
