@@ -322,3 +322,74 @@ def test_a_start_not_written_as_the_backfill_writes_it_is_refused(world, tmp_pat
     for mode in (["--execute", "--yes"], ["--verify"], ["--reconcile"], []):
         assert _command(path, *mode) == 2
     assert _everything(world) == before
+
+
+# --- no option may overwrite the evidence ------------------------------------------------------------------------------------------------------
+
+CLASHES = {
+    "checkpoint is the ledger": {"--checkpoint": "ledger.jsonl"},
+    "checkpoint is the ledger spelled differently": {"--checkpoint": "sub/../ledger.jsonl"},
+    "checkpoint's temporary file is the ledger": {"--ledger": "state.json.tmp", "--checkpoint": "state.json"},
+    "report is the ledger": {"--report-file": "ledger.jsonl"},
+    "report is the checkpoint": {"--report-file": "checkpoint.json"},
+    "report is another ledger": {"--report-file": "pilot.jsonl"},
+    "checkpoint is another ledger": {"--checkpoint": "pilot.jsonl"},
+    "report is a damaged ledger": {"--report-file": "damaged.jsonl"},
+}
+
+
+@pytest.mark.parametrize("ledger_exists", [False, True])
+@pytest.mark.parametrize("name", sorted(CLASHES))
+def test_the_backfill_refuses_an_output_that_would_overwrite_a_ledger(world, tmp_path, monkeypatch, name, ledger_exists):
+    """Refused before YouTube or any data is touched, whether the run's ledger exists yet or not; every file stays as it was."""
+    (tmp_path / "sub").mkdir()
+    options = {"--ledger": "ledger.jsonl", "--checkpoint": "checkpoint.json", **CLASHES[name]}
+    (tmp_path / "pilot.jsonl").write_text(_lines(RUN, INTENT), encoding="utf-8")
+    (tmp_path / "damaged.jsonl").write_text(_lines(RUN) + "{broken\n", encoding="utf-8")
+    if ledger_exists:
+        (tmp_path / options["--ledger"]).write_text(_lines(RUN, INTENT), encoding="utf-8")
+    monkeypatch.setattr(backfill, "_real_youtube_factory", lambda: pytest.fail("YouTube must not be reached"))
+    before, files = _everything(world), {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+
+    code = backfill.main(["--execute", "--yes", "--writers-deployed", *(part for flag, value in options.items() for part in (flag, str(tmp_path / value)))])
+
+    assert code == 2 and _everything(world) == before and {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == files
+
+
+def test_a_backfill_dry_run_cannot_write_its_report_over_a_ledger(world, tmp_path):
+    """A dry run writes the report too."""
+    (tmp_path / "ledger.jsonl").write_text(_lines(RUN, INTENT), encoding="utf-8")
+    code = backfill.main(["--ledger", str(tmp_path / "none.jsonl"), "--report-file", str(tmp_path / "ledger.jsonl")])
+    assert code == 2 and (tmp_path / "ledger.jsonl").read_text(encoding="utf-8") == _lines(RUN, INTENT)
+
+
+def test_a_backfill_with_separate_files_still_runs(world, tmp_path, monkeypatch):
+    """Control: a report beside the ledger is written, and writing over an earlier report is allowed."""
+    monkeypatch.setattr(backfill, "_real_youtube_factory", lambda: object())
+    monkeypatch.setattr(backfill, "run_backfill", lambda rows, **kwargs: {"status": "COMPLETE", "masterWritesPlannedMax": 0})
+    (tmp_path / "report.json").write_text(json.dumps({"status": "PARTIAL"}), encoding="utf-8")
+    argv = ["--execute", "--yes", "--writers-deployed", "--ledger", str(tmp_path / "ledger.jsonl"), "--checkpoint", str(tmp_path / "cp.json"),
+            "--report-file", str(tmp_path / "report.json")]
+    assert backfill.main(argv) == 0 and json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))["status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("target", ["ledger.jsonl", "pilot.jsonl"])
+@pytest.mark.parametrize("mode", MODES)
+def test_the_rollback_refuses_a_report_that_would_overwrite_a_ledger(world, tmp_path, mode, target):
+    """No mode may replace evidence with its report."""
+    _backfill(world, tmp_path)
+    (tmp_path / "pilot.jsonl").write_text(_lines(RUN, INTENT), encoding="utf-8")
+    before, files = _everything(world), {name: (tmp_path / name).read_bytes() for name in ("ledger.jsonl", "pilot.jsonl")}
+
+    code = rollback.main([*_args(tmp_path / "ledger.jsonl"), *mode, "--report-file", str(tmp_path / target)])
+
+    assert code == 2 and _everything(world) == before and {name: (tmp_path / name).read_bytes() for name in files} == files
+
+
+@pytest.mark.parametrize("mode", [["--reconcile"], ["--verify"]])
+def test_a_read_only_mode_says_its_counts_are_not_changes(world, tmp_path, capsys, mode):
+    """The outcome counts name what --execute would do."""
+    _backfill(world, tmp_path)
+    capsys.readouterr()
+    rollback.main([*_args(tmp_path / "ledger.jsonl"), *mode])
+    assert "nothing is changed" in capsys.readouterr().out

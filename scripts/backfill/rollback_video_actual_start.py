@@ -68,6 +68,7 @@ from scripts.backfill.backfill_video_actual_start import (  # noqa: E402
     LedgerEntry,
     LedgerError,
     Pacer,
+    overwrite_refusal,
     scan_catalog_items,
 )
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video  # noqa: E402
@@ -433,6 +434,10 @@ def main(argv: list[str] | None = None) -> int:
         print("YOBI_HISTORY_BUCKET is not configured; refusing to run.")
         return 2
     ledger_path = Path(args.ledger)
+    refusal = overwrite_refusal(ledger_path, {"--report-file": Path(args.report_file)} if args.report_file else {})
+    if refusal:
+        print(f"{refusal}; nothing was written.")
+        return 2
     try:
         loaded = Ledger.load(ledger_path)
     except (OSError, LedgerError) as exc:
@@ -453,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
     mode = ("EXECUTE (writes)" if args.execute else "VERIFY (reads, no write)" if args.verify else "ACCEPT KEPT (writes the ledger only)" if accepting
             else "RECONCILE (reads, no write)" if reads else "DRY RUN (ledger only)")
     print(f"=== F37 actual-start rollback -- {mode} ===")
+    if args.reconcile or args.verify:
+        print("(read only: counts such as removed say what --execute would do; nothing is changed)")
     print(f"ledgerEntries: {len(entries)}")
     for state, count in sorted(Counter(entry.state for entry in entries).items()):
         print(f"  recorded {state}: {count}")

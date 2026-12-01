@@ -77,7 +77,8 @@ it.**
 **When the proof ends.** A history writer that holds the identical time on its own authority removes the run id, so the value is kept:
 
 - the history worker, when it observed the time itself and the backfill's copy of it was not yet on the manifest it read at the start of that run, or when
-  that manifest held the time without a run id (an observation saved by an earlier attempt). This also applies with its writer switch off;
+  that manifest held the time without a run id (an observation saved by an earlier attempt). The manifest case also applies with its writer switch off,
+  when the worker records no observation of its own;
 - the completion lifecycle, when the start it reports is the one stored.
 
 An observation made after the backfill's copy was visible, or of another time, changes nothing: the value stays removable, so a wrong backfill value does.
@@ -132,9 +133,10 @@ size below about five minutes) and all 16 manifest shards, looking for starts th
 
 - **The ledger is the evidence.** It starts with a record naming the run and the history bucket and table, and every run adds one. A file that is not such a
   ledger (an empty file, the checkpoint, a report), a damaged one, or a ledger of other data is refused with exit 2, by the rollback and by the backfill.
-  A start not written exactly as the backfill writes it is refused too. Missing lines are found only through the run ids still stored: **a value that has
-  also lost its run id, and whose ledger lines are gone, cannot be detected.** Keep every ledger unchanged, in a durable place, until the backfill is
-  accepted. Without it no tool here removes the values. The ledger names the bucket and table, not the account or region: run it only where it was written.
+  Both tools refuse a `--report-file` or `--checkpoint` that names the ledger, each other or any existing ledger. A start not written exactly as the
+  backfill writes it is refused too. Missing lines are found only through the run ids still stored: **a value that has also lost its run id, and whose
+  ledger lines are gone, cannot be detected.** Keep every ledger unchanged, in a durable place, until the backfill is accepted. Without it no tool here
+  removes the values. The ledger names the bucket and table, not the account or region: run it only where it was written.
 - `PARTIAL` (exit 1): a read, removal or manifest patch failed. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
   stopped run is finished and a repeated one changes nothing.
 - A line cut off by a stopped process is ignored and repaired by `--execute`; until then `--verify` refuses. Any other damaged line stops the tool before it

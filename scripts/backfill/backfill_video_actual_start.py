@@ -141,7 +141,7 @@ class Checkpoint:
         """Atomically persist the checkpoint (no-op without a path)."""
         if self.path is None:
             return
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp = _checkpoint_files(self.path)["the checkpoint's temporary file"]
         state = {"settled": self.settled, "manifestPending": self.manifest_pending, "manifestPendingRuns": self.manifest_pending_runs}
         tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.path)
@@ -357,6 +357,42 @@ def _ledger_record(line: str) -> dict[str, Any] | None:
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
     return record if all(isinstance(value, str) for value in values) else None
+
+
+def _same_file(one: Path, other: Path) -> bool:
+    """Whether two paths name one file, existing or not (another spelling, case or link included)."""
+    if one.exists() and other.exists():
+        return os.path.samefile(one, other)
+    return os.path.normcase(one.resolve()) == os.path.normcase(other.resolve())
+
+
+def _starts_like_a_ledger(path: Path) -> bool:
+    """Whether the file's first line is a ledger's run record, whatever follows (a damaged ledger is still evidence)."""
+    if not path.is_file():
+        return False
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        first = next((line for line in handle if line.strip()), "")
+    record = _ledger_record(first)
+    return record is not None and record.get("ledger") == LEDGER_TYPE
+
+
+def overwrite_refusal(ledger: Path, outputs: dict[str, Path]) -> str | None:
+    """Why writing these files could destroy a ledger, or None: an output that is this run's ledger, another output, or any existing ledger. Without
+    a ledger no tool here can remove what was written."""
+    taken = {"--ledger": ledger}
+    for name, path in outputs.items():
+        clash = next((other for other, used in taken.items() if _same_file(path, used)), None)
+        if clash:
+            return f"{name} and {clash} name the same file"
+        if _starts_like_a_ledger(path):
+            return f"{name} names an existing ledger, which it would overwrite"
+        taken[name] = path
+    return None
+
+
+def _checkpoint_files(path: Path) -> dict[str, Path]:
+    """The checkpoint and the temporary file each save writes before renaming it."""
+    return {"--checkpoint": path, "the checkpoint's temporary file": path.with_suffix(path.suffix + ".tmp")}
 
 
 def scan_catalog_items(
@@ -760,6 +796,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.execute and not args.writers_deployed:
         print("Refusing to write without --writers-deployed: older writer functions erase stored starts (nothing was written).")
+        return 2
+    outputs = _checkpoint_files(Path(args.checkpoint)) if args.execute else {}  # only an executing run saves a checkpoint
+    if args.report_file:
+        outputs["--report-file"] = Path(args.report_file)
+    refusal = overwrite_refusal(Path(args.ledger), outputs)
+    if refusal:
+        print(f"{refusal}; nothing was written.")
         return 2
 
     if args.execute and Path(args.ledger).exists() and Path(args.ledger).stat().st_size:
