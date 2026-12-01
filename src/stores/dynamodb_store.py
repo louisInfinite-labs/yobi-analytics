@@ -44,7 +44,7 @@ from stores.snapshot_store import (
 )
 from stores.snapshot_store import _summary_to_raw
 from stores.snapshot_store import _to_raw as _snapshot_to_raw
-from tracking.video_master import VALID_CONTENT_TYPES, VALID_LIVE_STATUSES, Video, VideoMasterError
+from tracking.video_master import ACTUAL_START_BACKFILL_RUN_ATTR, VALID_CONTENT_TYPES, VALID_LIVE_STATUSES, Video, VideoMasterError
 from tracking.video_master import _parse_video as _parse_video_raw
 from tracking.video_master import _to_raw as _video_to_raw
 from tracking.video_topics import TOPIC_IDS
@@ -561,21 +561,29 @@ def set_video_short(video_id: str) -> bool:
     return True
 
 
-def set_video_actual_start(video_id: str, actual_start_at: str) -> bool:
-    """Set only `actualStartAt` on an existing livestream that has none yet; nothing else is touched (F37 backfill).
+def set_video_actual_start(video_id: str, actual_start_at: str, backfill_run: str) -> bool:
+    """Set `actualStartAt`, and the backfill run that wrote it, on an existing livestream that has no start yet; nothing else is touched (F37 backfill).
 
-    A targeted UpdateItem rather than upsert_videos' whole-item put, conditional on the video existing, being a livestream
-    (contentType = "live") and having NO stored start, so a stored start is never overwritten and re-running the same write is a
-    harmless rejection. Returns False when the condition rejects the write (missing video, not a livestream, or already set).
+    A targeted UpdateItem rather than upsert_videos' whole-item put, conditional on the video existing, being a livestream (contentType = "live") and
+    having NO stored start, so a stored start is never overwritten. The run id is stored in the same write: it proves later (rollback) that this write
+    landed, however its answer was received. The one exception to "no stored start" is this very write already being there (same value, same run): a
+    retry after a lost answer then reports success instead of a rejection. Returns False when the condition rejects the write (missing video, not a
+    livestream, or a start someone else stored).
     """
+    if not backfill_run:
+        raise ValueError("backfill_run is required: an unmarked write could never be told apart from another writer's")
     table = _resource().Table(VIDEO_MASTER_TABLE)
     try:
         table.update_item(
             Key={"videoId": video_id},
-            UpdateExpression="SET #actualStartAt = :start",
-            ConditionExpression="attribute_exists(#videoId) AND #contentType = :live AND attribute_not_exists(#actualStartAt)",
-            ExpressionAttributeNames={"#videoId": "videoId", "#contentType": "contentType", "#actualStartAt": "actualStartAt"},
-            ExpressionAttributeValues={":live": "live", ":start": actual_start_at},
+            UpdateExpression="SET #actualStartAt = :start, #run = :run",
+            ConditionExpression=(
+                "attribute_exists(#videoId) AND #contentType = :live AND (attribute_not_exists(#actualStartAt) OR (#actualStartAt = :start AND #run = :run))"
+            ),
+            ExpressionAttributeNames={
+                "#videoId": "videoId", "#contentType": "contentType", "#actualStartAt": "actualStartAt", "#run": ACTUAL_START_BACKFILL_RUN_ATTR,
+            },
+            ExpressionAttributeValues={":live": "live", ":start": actual_start_at, ":run": backfill_run},
         )
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":

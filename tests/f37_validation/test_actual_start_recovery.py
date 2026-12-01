@@ -23,6 +23,8 @@ from tests.f37_validation.test_actual_start_race import START, _LegacyMaster, _s
 from tracking.tracking_manifest import S3TrackingManifestStore
 from tracking.video_master import Video
 
+pytestmark = pytest.mark.usefixtures("actual_start_writes_on")  # these test what the writers store with the F37 switch on
+
 OBSERVED = {"title": "t", "viewCount": 5, "contentType": "live", "liveStatus": "completed", "actualStartTime": "2026-11-24T10:00:00Z"}
 
 

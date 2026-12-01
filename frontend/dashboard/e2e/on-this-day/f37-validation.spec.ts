@@ -294,7 +294,7 @@ test.describe("F37 On this day against the real handler on fake AWS", () => {
     // Native selects change from the keyboard.
     await page.getByLabel("Month", { exact: true }).focus()
     const month = await page.getByLabel("Month", { exact: true }).inputValue()
-    await page.keyboard.press("ArrowDown")
+    await page.keyboard.press(month === "12" ? "ArrowUp" : "ArrowDown") // the view opens on today's month, and December is the last option
     await expect.poll(() => page.getByLabel("Month", { exact: true }).inputValue()).not.toBe(month)
 
     expectIsolated(rec)

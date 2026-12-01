@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,6 +123,9 @@ class Video:
     # that has started. Written once and never overwritten (a stream starts once); None for uploads/Shorts/Premieres, for an upcoming stream
     # and for a record not observed since this field existed -- never defaulted to published_at.
     actual_start_at: str | None = None
+    # F37: the id of the backfill run whose own write stored actual_start_at (None when anything else stored it). It is what lets the rollback prove
+    # which values the backfill wrote, so every writer that replaces a whole item must carry it along with the start.
+    actual_start_backfill_run: str | None = None
 
 
 class VideoMasterStore(Protocol):
@@ -256,6 +260,7 @@ def _parse_video(raw: dict) -> Video:
             content_type=_optional_content_type(raw, video_id),
             live_status=_optional_live_status(raw, video_id),
             actual_start_at=_optional_iso_datetime_str(raw, "actualStartAt", video_id),
+            actual_start_backfill_run=_optional_str(raw, ACTUAL_START_BACKFILL_RUN_ATTR, video_id),
         )
     except (KeyError, TypeError) as exc:
         raise VideoMasterError(f"Malformed Video Master record, missing/invalid field: {exc}") from exc
@@ -324,8 +329,22 @@ def _validated_live_status(value: object, video_id: str) -> str | None:
     return value
 
 
+# F37 writer switch. Storing a NEW actualStartAt is off unless this variable is exactly "true" in the function's environment. Keeping an already stored
+# start (reading and writing it back unchanged) is never switched off.
+ACTUAL_START_WRITES_ENV = "YOBI_ACTUAL_START_WRITES"
+
+
+def actual_start_writes_enabled() -> bool:
+    """Whether this function may store new livestream starts (F37): only when the switch is exactly "true"; read on every call."""
+    return os.environ.get(ACTUAL_START_WRITES_ENV) == "true"
+
+
+# F37: the Video Master attribute naming the backfill run that stored an actualStartAt (see Video.actual_start_backfill_run).
+ACTUAL_START_BACKFILL_RUN_ATTR = "actualStartBackfillRun"
+
+
 def normalize_actual_start(value: object) -> str | None:
-    """A YouTube actualStartTime as the one stored shape: the same instant as an ISO 8601 UTC string ("+00:00" for YouTube's "Z"), or None when absent/malformed.
+    """A YouTube actualStartTime as the one stored shape: the same instant as an ISO 8601 UTC string ("+00:00" for YouTube's "Z"), or None when absent, malformed or impossible to convert.
 
     The instant is kept exactly (second precision); an input carrying another offset is converted to UTC, never shifted. It is only ever converted to JST at presentation
     time. Never derived from scheduledStartTime or publishedAt, and a value without an offset is rejected (its instant would be a guess).
@@ -334,9 +353,9 @@ def normalize_actual_start(value: object) -> str | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc).isoformat() if parsed.utcoffset() is not None else None
+    except (ValueError, OverflowError):  # OverflowError: a year-1 or year-9999 value whose UTC form does not exist
         return None
-    return parsed.astimezone(timezone.utc).isoformat() if parsed.tzinfo is not None else None
 
 
 def _optional_iso_datetime_str(raw: dict, field: str, video_id: str) -> str | None:
@@ -431,4 +450,6 @@ def _to_raw(video: Video) -> dict:
         raw["liveStatus"] = live_status
     if video.actual_start_at is not None:
         raw["actualStartAt"] = video.actual_start_at
+    if video.actual_start_backfill_run is not None:
+        raw[ACTUAL_START_BACKFILL_RUN_ATTR] = video.actual_start_backfill_run
     return raw

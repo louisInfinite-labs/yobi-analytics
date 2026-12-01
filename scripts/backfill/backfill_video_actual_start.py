@@ -14,9 +14,9 @@ What it does per run (--execute only), bounded by --max-batches:
 1. YouTube videos.list through collection.youtube_client.get_video_statistics (the production parser): 50 ids per request,
    1 quota unit per request, shard by shard.
 2. For each video YouTube returns as a completed livestream WITH a plausible actualStartTime: ONE conditional UpdateItem on Video
-   Master (stores.dynamodb_store.set_video_actual_start): it only sets actualStartAt, only on a livestream that has none. A stored
-   start is never overwritten and an unchanged value is never written. A failed write is counted, leaves that video eligible and
-   does not lose the writes that succeeded.
+   Master (stores.dynamodb_store.set_video_actual_start): it only sets actualStartAt (and this run's id, actualStartBackfillRun), only
+   on a livestream that has no start. A stored start is never overwritten and an unchanged value is never written. A failed write is
+   counted, leaves that video eligible and does not lose the writes that succeeded.
 3. The tracking manifest shard is patched once per shard (S3 conditional read-modify-write) so the ranking reducer sees the
    value; a crash between 2 and 3 is repaired from the checkpoint's `manifestPending`, and by step 0, on the next run.
 
@@ -24,12 +24,14 @@ Capacity: Video Master is capped at 100 write / 200 read request units per secon
 writes are paced (--max-writes-per-second, default 20; each write also costs one unit on the creatorId index) and the planning
 scan is paced (--max-read-units-per-second, default 50).
 
-Rollback: every write is first recorded in the ledger file (--ledger) and then marked written / rejected / failed;
-scripts/backfill/rollback_video_actual_start.py removes exactly the recorded values.
+Rollback: every write is first recorded in the ledger file (--ledger), with this run's id, and then marked written / rejected /
+failed. The rollback does not trust that mark: a write whose answer was lost is recorded "failed" although it landed.
+scripts/backfill/rollback_video_actual_start.py removes exactly the values stored with a run id recorded in the ledger.
 
 Videos YouTube does not return (deleted/private), returns without a usable start, or no longer reports as a completed livestream
 are NEVER given a guessed date: they are recorded in the checkpoint's `settled` map and reported, and are not requested again
-unless --retry-unavailable is given.
+unless --retry-unavailable is given. A stored start without a UTC offset is left as it is (not eligible, never rewritten), shown as
+undated, and counted in `completedWithUnusableStart`.
 
 Scope: --organization / --creator limit planning and writes to those creators and read Video Master through the creatorId index (a few thousand items, never a
 full-table scan); without a scope the whole table is scanned once. --probe-only asks YouTube (spends quota) but writes nothing, to measure recoverability first.
@@ -52,6 +54,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -158,8 +161,18 @@ class Pacer:
             self._sleep(start - now)
 
 
+@dataclass(frozen=True)
+class LedgerEntry:
+    """What a ledger knows about one (videoId, value): its newest state and every backfill run that tried to write it."""
+
+    video_id: str
+    actual_start_at: str
+    state: str
+    run_ids: frozenset[str] = frozenset()
+
+
 class Ledger:
-    """Append-only record of what this tool wrote (JSON lines), so exactly those values can be removed again."""
+    """Append-only record of what this tool tried to write (JSON lines), so exactly its own values can be removed again."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -169,28 +182,71 @@ class Ledger:
         lines = "".join(json.dumps(record, sort_keys=True) + "\n" for record in records)
         if not lines:
             return
+        self._drop_torn_line()
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(lines)
             handle.flush()
             os.fsync(handle.fileno())
 
+    def _drop_torn_line(self) -> None:
+        """Repair a last line a stopped process left unfinished, so the next record is not glued to it.
+
+        A complete record that only lacks its newline is kept; a partial one is cut off. Nothing is lost: an append is on disk before the writes it
+        announces begin, so an unfinished "intent" announced no write yet, and an unfinished outcome still has its intent."""
+        if not self.path.exists():
+            return
+        data = self.path.read_bytes()
+        if not data or data.endswith(b"\n"):
+            return
+        start = data.rfind(b"\n") + 1
+        with self.path.open("r+b") as handle:
+            if _ledger_record(data[start:].decode("utf-8", errors="replace")) is None:
+                handle.truncate(start)
+            else:
+                handle.seek(0, os.SEEK_END)
+                handle.write(b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
     @staticmethod
-    def latest(path: Path) -> dict[tuple[str, str], str]:
-        """(videoId, actualStartAt) -> its newest recorded state ("intent", "written", "rejected" or "failed")."""
-        states: dict[tuple[str, str], str] = {}
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    def entries(path: Path) -> dict[tuple[str, str], LedgerEntry]:
+        """(videoId, actualStartAt) -> its LedgerEntry. States: "intent", "written", "rejected" and "failed" from the backfill, "removing" and
+        "rolledBack" from the rollback. Raises ValueError for a damaged ledger; an unfinished last line (see _drop_torn_line) is ignored."""
+        lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+        found: dict[tuple[str, str], LedgerEntry] = {}
+        for number, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
-            try:
-                record = json.loads(line)
-                key = (record["videoId"], record["actualStartAt"])
-                state = record["state"]
-            except (ValueError, KeyError, TypeError):
-                raise ValueError(f"ledger line {number} is not a ledger record") from None
-            # A later run's "rejected" must not hide that an earlier run did write this exact value.
-            if states.get(key) != "written":
-                states[key] = state
-        return states
+            record = _ledger_record(line)
+            if record is None:
+                if number == len(lines):  # no newline after it: a stopped process, not damage
+                    print(f"ledger: ignoring the unfinished last line {number}", file=sys.stderr)
+                    continue
+                raise ValueError(f"ledger line {number} is not a ledger record")
+            key = (record["videoId"], record["actualStartAt"])
+            state, run_id = record["state"], record.get("runId")
+            previous = found.get(key)
+            run_ids = (previous.run_ids if previous else frozenset()) | ({run_id} if run_id else set())
+            # A later run's "rejected" or "failed" must not hide that this exact value was written (or that its removal had begun).
+            if previous and previous.state in ("written", "removing") and state in ("intent", "rejected", "failed"):
+                state = previous.state
+            found[key] = LedgerEntry(key[0], key[1], state, frozenset(run_ids))
+        return found
+
+    @staticmethod
+    def latest(path: Path) -> dict[tuple[str, str], str]:
+        """(videoId, actualStartAt) -> its newest recorded state (see entries)."""
+        return {key: entry.state for key, entry in Ledger.entries(path).items()}
+
+
+def _ledger_record(line: str) -> dict[str, str] | None:
+    """The record on one ledger line, or None when the line is not a complete record."""
+    try:
+        record = json.loads(line)
+        values = [record["videoId"], record["actualStartAt"], record["state"], record.get("runId", "")]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return record if all(isinstance(value, str) for value in values) else None
 
 
 def scan_catalog_items(pacer: Pacer, *, page_items: int = SCAN_PAGE_ITEMS, table: Any = None) -> list[dict[str, Any]]:
@@ -259,12 +315,14 @@ def plan_backfill(rows: list[CatalogRow], *, settled: dict[str, str] | None = No
     listed: set[str] = set()
     eligible_by_year: Counter[str] = Counter()
     already = 0
+    unusable = 0
     for row in rows:
         kinds[row.content_type or "unclassified"] += 1
         if row.content_type == "live":
             live_by_status[row.live_status or "none"] += 1
             if row.live_status == "completed" and row.actual_start_at:
                 already += 1
+                unusable += normalize_actual_start(row.actual_start_at) is None  # no offset, or not a time: kept, shown as undated
         if is_eligible(row):
             if row.video_id in settled or row.video_id in listed:
                 continue
@@ -279,6 +337,7 @@ def plan_backfill(rows: list[CatalogRow], *, settled: dict[str, str] | None = No
         "liveByStatus": dict(sorted(live_by_status.items())),
         "completedLivestreams": live_by_status.get("completed", 0),
         "completedWithActualStart": already,
+        "completedWithUnusableStart": unusable,
         "completedMissingActualStart": live_by_status.get("completed", 0) - already,
         "settledExcluded": sum(1 for row in rows if is_eligible(row) and row.video_id in settled),
         "eligible": len(eligible),
@@ -362,18 +421,20 @@ def run_backfill(
     manifest_store: Any = None,
     youtube_factory: Callable[[], Any] | None = None,
     get_statistics: Callable[[Any, list[str]], tuple[list[dict], dict[str, str]]] = get_video_statistics,
-    write_start: Callable[[str, str], bool] | None = None,
+    write_start: Callable[[str, str, str], bool] | None = None,
     patch: Callable[..., Any] = patch_shard,
     creator_ids: set[str] | None = None,
     probe_only: bool = False,
     write_pacer: Pacer | None = None,
     ledger: Ledger | None = None,
     now: datetime | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Plan, and (execute=True) run, the backfill. A dry run touches nothing external; every collaborator is injected for tests.
 
     `creator_ids` limits the scope (for example the VSPO roster). `probe_only` (with execute=True) spends YouTube quota but writes NOTHING -- no Video
     Master update, no manifest patch, no checkpoint -- and reports how many of the planned videos YouTube can answer with a start time.
+    `write_start(video_id, start, run_id)` must store the run id together with the start; `run_id` is new for every run unless given.
     """
     rows_in_catalog = len(rows)
     if creator_ids is not None:
@@ -396,9 +457,11 @@ def run_backfill(
         settledNotCompletedLivestream=0, apiFailed=0, unparseable=0, manifestShardsPatched=0, batchesDeferred=0, abortedReason=None,
         settledImplausibleStart=0, writeFailed=0, manifestReconciled=0,
     )
+    run_id = run_id or uuid.uuid4().hex
     if probe_only:
         summary["probeRecoverable"] = 0
     else:
+        summary["runId"] = run_id
         _flush_pending(manifest_store, checkpoint, patch, summary)
         _reconcile_manifest(manifest_store, rows, patch, summary)
     moment = now or datetime.now(timezone.utc)
@@ -408,7 +471,7 @@ def run_backfill(
         if write_pacer is not None:
             write_pacer.wait()
         try:
-            return "written" if write_start(item[0], item[1]) else "rejected"
+            return "written" if write_start(item[0], item[1], run_id) else "rejected"
         except Exception as exc:  # throttling, a network fault: the video stays eligible for the next run
             print(f"write failed for {item[0]}: {type(exc).__name__}", file=sys.stderr)
             return "failed"
@@ -479,11 +542,11 @@ def run_backfill(
                 summary["probeRecoverable"] += len(to_write)
                 continue
             if ledger is not None:  # recorded BEFORE the writes: a killed process leaves no write unaccounted for
-                ledger.append({"videoId": v, "actualStartAt": s, "state": "intent"} for v, s in to_write.items())
+                ledger.append({"videoId": v, "actualStartAt": s, "state": "intent", "runId": run_id} for v, s in to_write.items())
             with ThreadPoolExecutor(max_workers=WRITE_WORKERS) as pool:
                 outcomes = dict(zip(to_write, pool.map(write_one, to_write.items())))
             if ledger is not None:
-                ledger.append({"videoId": v, "actualStartAt": to_write[v], "state": outcome} for v, outcome in outcomes.items())
+                ledger.append({"videoId": v, "actualStartAt": to_write[v], "state": outcome, "runId": run_id} for v, outcome in outcomes.items())
             for video_id, outcome in outcomes.items():
                 if outcome == "written":
                     summary["startsWritten"] += 1
@@ -544,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint", default="backfill_video_actual_start.checkpoint.json", help="Resumable checkpoint file.")
     parser.add_argument("--retry-unavailable", action="store_true", help="Request ids a previous run settled as unavailable/no start again.")
     parser.add_argument("--report-file", help="Write the final summary as JSON to this file.")
-    parser.add_argument("--writers-deployed", action="store_true", help="Required with --execute: the start-preserving writer functions are live.")
+    parser.add_argument("--writers-deployed", action="store_true", help="Required with --execute: the start-preserving writer functions are live and the history worker's writer switch is on.")
     parser.add_argument("--max-writes-per-second", type=float, default=DEFAULT_MAX_WRITES_PER_SECOND, help="Video Master write pace (the table's cap is 100/s, shared).")
     parser.add_argument("--max-read-units-per-second", type=float, default=DEFAULT_MAX_READ_UNITS_PER_SECOND, help="Pace of the whole-table planning scan (cap 200/s, shared).")
     parser.add_argument("--ledger", default="backfill_video_actual_start.ledger.jsonl", help="Append-only record of the writes, used by the rollback script.")

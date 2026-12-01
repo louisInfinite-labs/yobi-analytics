@@ -14,6 +14,7 @@ from tracking.video_master import (
     VALID_LIVE_STATUSES,
     Video,
     VideoMasterStore,
+    actual_start_writes_enabled,
     is_classification_incomplete,
     normalize_actual_start,
 )
@@ -147,7 +148,9 @@ def collect_history_shard(
     completed — never a double application, and never a lost one.
     """
     _validate_shard(shard)
-    require_conditional_write_support(video_master_store)
+    record_starts = actual_start_writes_enabled()
+    if record_starts:
+        require_conditional_write_support(video_master_store)
     entries = manifest_store.read_shard(shard)
     _reject_wrong_shard_entries(entries, shard=shard)
     active_entries = [entry for entry in entries if entry.active]
@@ -176,7 +179,9 @@ def collect_history_shard(
         requested_count = len(fresh_rows)
         # F37: HistoryRow carries no start, but the fresh run saved every newly observed start on this shard's manifest entry before it wrote
         # the rows (_persist_observed_starts_to_manifest), so a retry recovers it from there with no second YouTube call.
-        actual_start_by_video = {entry.video_id: entry.actual_start_at for entry in active_entries if entry.actual_start_at}
+        actual_start_by_video = (
+            {entry.video_id: entry.actual_start_at for entry in active_entries if entry.actual_start_at} if record_starts else {}
+        )
     else:
         due_ids = set(
             select_due_video_ids(
@@ -208,7 +213,7 @@ def collect_history_shard(
             )
             for video in videos
         ]
-        actual_start_by_video = _actual_starts_from_observations(videos)
+        actual_start_by_video = _actual_starts_from_observations(videos) if record_starts else {}
         _persist_observed_starts_to_manifest(manifest_store, shard=shard, active_entries=active_entries, videos=videos, starts=actual_start_by_video)
         rows = sorted(fresh_rows + carried_rows, key=lambda row: row.video_id)
         history_key = history_store.write_daily_shard(collection_date, shard, rows)
@@ -597,7 +602,15 @@ def _write_scheduler_updates(
     the completion lifecycle or the backfill goes through the store's conditional put, so a write that landed between this worker's read and its put
     is never silently replaced (see _put_livestream_update). A store without that conditional put (a test double implementing only get_video and
     upsert_videos) keeps the plain batch for everything: behaviour unchanged. No YouTube call is involved at any point.
+
+    With the writer switch off (actual_start_writes_enabled) every update goes out in that batch, as before F37. Switch this function on before any other
+    writer of starts (completion lifecycle, backfill) and off after them, so a start they write is always protected.
     """
+    if not actual_start_writes_enabled():
+        updates = [update for _existing, update in baselines]
+        if updates:
+            video_master_store.upsert_videos(updates)
+        return updates
     require_conditional_write_support(video_master_store)
     guarded_put = getattr(video_master_store, "put_video_if_live_state_unchanged", None)
     plain: list[Video] = []
@@ -643,10 +656,18 @@ def _put_livestream_update(existing: Video, update: Video, *, put, reread) -> Vi
 
 
 def _on_top_of_stored_live_state(update: Video, stored: Video) -> Video:
-    """`update` with the livestream status and start another writer stored in the meantime (a stored start is never replaced)."""
+    """`update` with the livestream status and start another writer stored in the meantime (a stored start is never replaced).
+
+    A start always travels with the backfill run that wrote it (or with none), so the rollback can still recognise it after this put."""
     if update.content_type != "live" or stored.content_type != "live":
         return update
-    return replace(update, live_status=stored.live_status, actual_start_at=stored.actual_start_at or update.actual_start_at)
+    start_from = stored if stored.actual_start_at else update
+    return replace(
+        update,
+        live_status=stored.live_status,
+        actual_start_at=start_from.actual_start_at,
+        actual_start_backfill_run=start_from.actual_start_backfill_run,
+    )
 
 
 def _persist_observed_starts_to_manifest(

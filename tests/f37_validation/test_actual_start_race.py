@@ -17,6 +17,8 @@ from stores import dynamodb_store
 from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
 from tracking.video_master import Video
 
+pytestmark = pytest.mark.usefixtures("actual_start_writes_on")  # these test what the writers store with the F37 switch on
+
 START = "2026-11-24T10:00:00+00:00"
 
 
@@ -177,12 +179,13 @@ def test_the_start_backfill_landing_in_the_window_is_kept(world, monkeypatch):
     """The operator backfill (set_video_actual_start) writes only the start: the status is unchanged, the put must still be rejected and merged."""
     dynamodb_store.upsert_videos([_stream(live_status="completed")])
     publish_manifest_from_master(world)
-    master = _GuardedMaster("ls-race", lambda: dynamodb_store.set_video_actual_start("ls-race", START))
+    master = _GuardedMaster("ls-race", lambda: dynamodb_store.set_video_actual_start("ls-race", START, "run-1"))
 
     _observe(world, monkeypatch, master, live_status="completed")
 
     after = dynamodb_store.get_video("ls-race")
     assert (after.live_status, after.actual_start_at) == ("completed", START)
+    assert after.actual_start_backfill_run == "run-1"  # the merged put keeps the proof of who wrote it
 
 
 def test_a_second_collision_inside_the_retry_is_also_handled(world, monkeypatch):

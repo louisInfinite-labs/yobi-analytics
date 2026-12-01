@@ -882,7 +882,8 @@ def _on_this_day_instant(row: dict[str, Any]) -> tuple[datetime | None, str | No
 
     A completed livestream is dated by its verified actual start (`actualStartAt`); without one it is undated, never given
     publishedAt (which is not its start). An upload/Short/Premiere keeps publishedAt (a Premiere is published at its start). An
-    unclassified row cannot be told apart from a livestream, so it is undated too.
+    unclassified row cannot be told apart from a livestream, so it is undated too. So is a stored time without a UTC offset: it names no
+    instant, and assuming a zone could put the video on the wrong day (the year bounds keep every zone conversion possible).
     """
     content_type = row.get("contentType")
     if content_type == "live":
@@ -896,9 +897,12 @@ def _on_this_day_instant(row: dict[str, Any]) -> tuple[datetime | None, str | No
     if not isinstance(raw, str):
         return None, missing
     try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")), kind
+        instant = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
         return None, missing
+    if instant.utcoffset() is None or not 1 < instant.year < 9999:
+        return None, missing
+    return instant, kind
 
 
 def get_creator_videos_on_this_day(query: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:

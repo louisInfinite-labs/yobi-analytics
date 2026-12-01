@@ -74,7 +74,7 @@ def test_a_status_written_by_another_writer_after_the_read_rejects_the_put(table
 def test_a_start_filled_by_another_writer_rejects_a_put_that_read_none(table):
     """The backfill fills only the start; the status is unchanged but the put must still be rejected."""
     upsert_videos([_stream(live_status="completed")])
-    assert set_video_actual_start("v1", START) is True
+    assert set_video_actual_start("v1", START, "run-1") is True
 
     assert put_video_if_live_state_unchanged(replace(_stream(live_status="completed"), snapshot_count=8), expected_live_status="completed", expected_has_actual_start=False) is False
     assert get_video("v1").actual_start_at == START

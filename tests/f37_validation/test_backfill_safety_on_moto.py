@@ -119,10 +119,11 @@ def test_failed_writes_do_not_lose_the_successful_ones_and_are_retried(world, tm
     """Every third write is throttled: the others reach Video Master AND the manifest, the failures stay eligible, and a re-run finishes."""
     failing = set(IDS[::3])
 
-    def flaky(video_id, start):
+    def flaky(video_id, start, run_id):
+        """Fail for the chosen videos, otherwise act normally."""
         if video_id in failing:
             raise RuntimeError("ThrottlingException")
-        return dynamodb_store.set_video_actual_start(video_id, start)
+        return dynamodb_store.set_video_actual_start(video_id, start, run_id)
 
     first = _run(world, tmp_path, write_start=flaky)
     assert first["status"] == backfill.STATUS_PARTIAL
@@ -138,7 +139,8 @@ def test_failed_writes_do_not_lose_the_successful_ones_and_are_retried(world, tm
 
 def test_a_table_that_refuses_every_write_stops_the_run(world, tmp_path):
     """Consecutive batches that cannot be written abort instead of spending quota on the whole catalog."""
-    def refuse(video_id, start):
+    def refuse(video_id, start, run_id):
+        """Refuse every write."""
         raise RuntimeError("AccessDeniedException")
 
     summary = _run(world, tmp_path, write_start=refuse, batch_size=1)
@@ -149,7 +151,7 @@ def test_a_table_that_refuses_every_write_stops_the_run(world, tmp_path):
 def test_a_process_killed_after_the_writes_is_reconciled_on_the_next_run(world, tmp_path):
     """Video Master holds starts the checkpoint never recorded: the next run mirrors them to the manifest without asking YouTube again."""
     for video_id in IDS[:10]:
-        assert dynamodb_store.set_video_actual_start(video_id, START)
+        assert dynamodb_store.set_video_actual_start(video_id, START, "killed-run")
     assert _manifest(world)[IDS[0]] is None
     asked: list[str] = []
 
@@ -211,9 +213,11 @@ def test_the_ledger_records_intent_before_each_write_and_the_outcome_after(world
     """Every written video has an intent and a written record; a later rejection cannot hide an earlier write."""
     seen_at_write: list[bool] = []
 
-    def watching(video_id, start):
-        seen_at_write.append(f'"videoId": "{video_id}"' in (tmp_path / "ledger.jsonl").read_text(encoding="utf-8"))
-        return dynamodb_store.set_video_actual_start(video_id, start)
+    def watching(video_id, start, run_id):
+        """Check the ledger already announces this write, then write."""
+        recorded = (tmp_path / "ledger.jsonl").read_text(encoding="utf-8")
+        seen_at_write.append(f'"videoId": "{video_id}"' in recorded and f'"runId": "{run_id}"' in recorded)
+        return dynamodb_store.set_video_actual_start(video_id, start, run_id)
 
     _run(world, tmp_path, write_start=watching)
     assert all(seen_at_write) and len(seen_at_write) == len(IDS)
@@ -230,7 +234,7 @@ def test_rollback_removes_exactly_what_was_written_and_is_idempotent(world, tmp_
     ledger = str(tmp_path / "ledger.jsonl")
 
     assert rollback.main(["--ledger", ledger]) == 0  # dry run
-    assert "plannedRemovals: 24" in capsys.readouterr().out and _master()[IDS[0]] == START
+    assert "ledgerEntries: 24" in capsys.readouterr().out and _master()[IDS[0]] == START
 
     assert rollback.main(["--ledger", ledger, "--execute", "--yes", "--max-writes-per-second", "1000"]) == 0
     assert _master() == before_master and _manifest(world) == before_manifest
@@ -249,9 +253,9 @@ def test_rollback_keeps_a_value_that_changed_since(world, tmp_path):
 
     dynamodb_store.upsert_videos([replace(video, actual_start_at=newer)])
     publish_manifest_from_master(world)
-    removals, _ = rollback.planned_removals(tmp_path / "ledger.jsonl")
-    summary = rollback.run_rollback(removals, manifest_store=S3TrackingManifestStore(BUCKET, s3_client=world))
-    assert (summary["removed"], summary["leftUnchanged"], summary["failed"]) == (len(IDS) - 1, 1, 0)
+    entries = rollback.planned_entries(tmp_path / "ledger.jsonl")
+    summary = rollback.run_rollback(entries, manifest_store=S3TrackingManifestStore(BUCKET, s3_client=world))
+    assert (summary["removed"], summary["alreadyGone"], summary["failed"]) == (len(IDS) - 1, 1, 0)
     assert _master()[IDS[0]] == newer == _manifest(world)[IDS[0]]
     assert all(_master()[video_id] is None and _manifest(world)[video_id] is None for video_id in IDS[1:])
 
@@ -259,29 +263,21 @@ def test_rollback_keeps_a_value_that_changed_since(world, tmp_path):
 def test_rollback_that_fails_for_a_video_leaves_its_manifest_value_and_finishes_on_a_rerun(world, tmp_path):
     """A failed removal is reported as PARTIAL and repaired by running again."""
     _run(world, tmp_path)
-    removals, _ = rollback.planned_removals(tmp_path / "ledger.jsonl")
+    ledger = Ledger(tmp_path / "ledger.jsonl")
     store = S3TrackingManifestStore(BUCKET, s3_client=world)
 
-    def flaky(video_id, value):
+    def flaky(video_id, value, run_id):
+        """Fail for the chosen videos, otherwise act normally."""
         if video_id == IDS[5]:
             raise RuntimeError("throttled")
-        return rollback.remove_actual_start(video_id, value)
+        return rollback.remove_actual_start(video_id, value, run_id)
 
-    first = rollback.run_rollback(removals, manifest_store=store, remove=flaky)
+    first = rollback.run_rollback(rollback.planned_entries(ledger.path), manifest_store=store, ledger=ledger, remove=flaky)
     assert first["failed"] == 1 and first["status"].startswith("PARTIAL")
     assert _master()[IDS[5]] == START == _manifest(world)[IDS[5]]
-    second = rollback.run_rollback(removals, manifest_store=store)
-    assert second["status"] == "COMPLETE" and second["removed"] == 1
+    second = rollback.run_rollback(rollback.planned_entries(ledger.path), manifest_store=store, ledger=ledger)
+    assert second["status"] == "COMPLETE" and second["removed"] == 1 and second["alreadyRolledBack"] == len(IDS) - 1
     assert _manifest(world)[IDS[5]] is None and _master()[IDS[5]] is None
-
-
-def test_unconfirmed_entries_are_left_alone_unless_asked(tmp_path):
-    """An intent without an outcome is reported; --include-unconfirmed takes it."""
-    ledger = Ledger(tmp_path / "l.jsonl")
-    ledger.append([{"videoId": "a", "actualStartAt": START, "state": "intent"}, {"videoId": "b", "actualStartAt": START, "state": "intent"},
-                   {"videoId": "b", "actualStartAt": START, "state": "written"}, {"videoId": "c", "actualStartAt": START, "state": "failed"}])
-    assert rollback.planned_removals(tmp_path / "l.jsonl") == ([("b", START)], 1)
-    assert rollback.planned_removals(tmp_path / "l.jsonl", include_unconfirmed=True) == ([("a", START), ("b", START)], 0)
 
 
 @pytest.mark.parametrize("argv", [["--execute"], ["--max-writes-per-second", "0"]])

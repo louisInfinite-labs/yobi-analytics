@@ -13,6 +13,8 @@ from stores.history_store import S3HistoryStore, shard_for_video
 from tracking.tracking_manifest import S3TrackingManifestStore, publish_tracking_manifest
 from tracking.video_master import Video
 
+pytestmark = pytest.mark.usefixtures("actual_start_writes_on")  # these test what the writers store with the F37 switch on
+
 BUCKET = "test-history-bucket"
 REGION = "ap-northeast-1"
 VIDEO_ID = "video-000000"

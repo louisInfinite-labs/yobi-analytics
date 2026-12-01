@@ -576,7 +576,7 @@ def _resolve_candidates(
     """
     from collection.youtube_client import is_completed_premiere
     from stores.dynamodb_store import get_video, set_video_classification, set_video_live_status
-    from tracking.video_master import normalize_actual_start
+    from tracking.video_master import actual_start_writes_enabled, normalize_actual_start
 
     newly_ended: list[str] = []
     next_pending: dict[str, dict[str, Any]] = {}
@@ -631,7 +631,8 @@ def _resolve_candidates(
             else:
                 # F37: the probe that confirmed the end already carries YouTube's actualStartTime; it is written inside this same completion
                 # update (no extra request, no extra write) and only when YouTube reported one -- never scheduledStart or publishedAt.
-                actual_start = normalize_actual_start(probe.get("actualStartTime"))
+                # With the writer switch off nothing is added: the completion update is the same one made before F37.
+                actual_start = normalize_actual_start(probe.get("actualStartTime")) if actual_start_writes_enabled() else None
                 persisted = set_video_live_status(video_id, "completed", actual_start) if actual_start else set_video_live_status(video_id, "completed")
                 if not persisted:
                     attempts = int(state.get("attempts", 0)) + 1

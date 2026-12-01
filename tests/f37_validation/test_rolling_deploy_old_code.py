@@ -67,6 +67,7 @@ def test_old_readers_accept_the_new_manifest_and_ranking_result(new_format_data)
     assert result["oldRecentOk"] is True, result
     assert result["oldRecentCount"] == 1
     assert result["oldHasOnThisDay"] is False
+    assert result["oldReadsMarkedRecord"] == "ls-1"   # old code ignores the backfill's attributes instead of rejecting the record
 
 
 def test_an_old_manifest_writer_drops_the_start_until_a_new_writer_runs_known_hazard(new_format_data):

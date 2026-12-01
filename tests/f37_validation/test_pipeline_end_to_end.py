@@ -26,6 +26,8 @@ from tests import f37_events
 from tracking.tracking_manifest import S3TrackingManifestStore, manifest_key
 from tracking.video_master import Video
 
+pytestmark = pytest.mark.usefixtures("actual_start_writes_on")  # these test what the writers store with the F37 switch on
+
 GENERATED_AT = "2026-11-25T18:05:00+09:00"
 
 

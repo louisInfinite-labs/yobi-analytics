@@ -134,3 +134,9 @@ def no_external_network():
     _BLOCKED_NETWORK_ATTEMPTS.clear()
     if attempts:
         pytest.fail("This test tried to reach the network (blocked): " + ", ".join(attempts) + ". Stub the dependency in the test.", pytrace=False)
+
+
+@pytest.fixture
+def actual_start_writes_on(monkeypatch):
+    """F37: the writer switch set to on, for tests of the writers' storing behaviour (it is off unless asked for)."""
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", "true")

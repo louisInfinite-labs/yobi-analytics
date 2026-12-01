@@ -44,4 +44,11 @@ except Exception as exc:  # noqa: BLE001
     out["oldRecentOk"] = False
     out["oldRecentError"] = repr(exc)
 out["oldHasOnThisDay"] = hasattr(read_api, "get_creator_videos_on_this_day")
+
+from tracking import video_master  # noqa: E402
+
+# A Video Master item as the backfill leaves it (the start and the run that wrote it).
+marked = video_master._parse_video({"videoId": "ls-1", "creatorId": payload["creatorId"], "title": "t", "publishedAt": "2025-03-15T05:00:00+00:00",
+                                    "contentType": "live", "liveStatus": "completed", "actualStartAt": "2025-03-15T01:00:00+00:00", "actualStartBackfillRun": "r"})
+out["oldReadsMarkedRecord"] = marked.video_id
 print(json.dumps(out))

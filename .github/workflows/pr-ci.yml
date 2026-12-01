@@ -199,7 +199,11 @@ jobs:
           tests/api/test_provisional_new_video_visibility.py
           tests/collection/test_history_worker_store_binding.py
           tests/stores/test_dynamodb_video_guarded_put.py
+          tests/collection/test_actual_start_write_switch.py
+          tests/f37_validation/test_ambiguous_timestamps.py
           tests/f37_validation/test_actual_start_race.py
+          tests/f37_validation/test_backfill_reconciliation_on_moto.py
+          tests/f37_validation/test_writer_package_switch_off.py
           tests/f37_validation/test_actual_start_recovery.py
           tests/f37_validation/test_pipeline_end_to_end.py
           tests/f37_validation/test_backfill_on_moto.py

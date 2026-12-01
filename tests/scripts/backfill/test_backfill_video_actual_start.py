@@ -61,7 +61,9 @@ class _Env:
         self.requests.append(list(ids))
         return [self.answers[i] for i in ids if i in self.answers], {i: self.skipped.get(i, SKIP_REASON_NO_DATA) for i in ids if i not in self.answers}
 
-    def write_start(self, video_id, start):
+    def write_start(self, video_id, start, run_id):
+        """The fake master: first write wins."""
+        assert run_id
         if video_id in self.master:
             return False
         self.master[video_id] = start

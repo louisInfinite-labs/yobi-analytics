@@ -6,6 +6,8 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from stores.dynamodb_store import load_videos
 from stores.dynamodb_store import upsert_videos as upsert_dynamo_videos
 from tests.tracking.test_livestream_lifecycle import (  # noqa: F401  (fixtures + helpers of the existing lifecycle tests)
@@ -15,6 +17,8 @@ from tests.tracking.test_livestream_lifecycle import (  # noqa: F401  (fixtures 
     world,
 )
 from tracking.video_master import Video
+
+pytestmark = pytest.mark.usefixtures("actual_start_writes_on")  # these test what the writers store with the F37 switch on
 
 JST = timezone(timedelta(hours=9))
 
