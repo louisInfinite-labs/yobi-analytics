@@ -179,6 +179,23 @@ describe("On this day: request pace", () => {
     expect(selected()).toEqual(["11", "27"])
   })
 
+  it("asks about once a second while a date step stays held down", async () => {
+    await open()
+    await advance(5_000)
+    memoriesMock.mockClear()
+
+    // Ninety presses 33 ms apart: about three seconds of a repeating key. The rate limit is shared by every visitor.
+    for (let i = 0; i < 90; i++) {
+      await press("Next day")
+      await advance(33)
+    }
+    await advance(MIN_REQUEST_INTERVAL_MS)
+
+    expect(memoriesMock.mock.calls.length).toBeLessThanOrEqual(5) // the first press, about one a second, and the date it stopped on
+    expect(lastDate()).toEqual({ month: 1, day: 26 })
+    expect(selected()).toEqual(["1", "26"])
+  })
+
   it("does not delay a request made after a pause", async () => {
     await open()
     await advance(5_000)

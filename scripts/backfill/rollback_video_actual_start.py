@@ -14,19 +14,20 @@ For each (videoId, value) in the ledger, Video Master is read (strongly consiste
 | no value, another value or no item | nothing to remove; a manifest copy of a confirmed write is cleared |
 | (entry already rolled back) the value with no id | left: stored again by something else since (`reobserved`) |
 
-The manifest is changed only for a value this run removed, or a confirmed write that Video Master no longer holds. Progress is recorded in the same ledger
+The manifest is changed only for a value this run removed, or a confirmed write (or earlier removal) that Video Master no longer holds. Progress is recorded in the same ledger
 ("removing" before a change, "rolledBack" after it), so a stopped or failed run is finished by running it again, and running it again changes nothing more.
 
 What it does not undo: ranking results already built (the next daily reducer run rebuilds them), and a start a switched-on writer function observes again
 afterwards (it carries no run id, so it is left; switch the writers off first if the field must stay absent). Run it while no backfill is running and
 outside the daily pipeline: a history worker that read an item before its removal can store the old value and id again, which another run of this script
-removes. Last resort for data loss: DynamoDB point-in-time recovery into a new table.
+removes. So an --execute run is never final by itself: after the next daily pipeline run --verify, and repeat --execute and --verify until it reports
+VERIFIED. Last resort for data loss: DynamoDB point-in-time recovery into a new table.
 
-Safety: dry run by default (reads only the ledger); --reconcile also reads Video Master and the manifest and writes nothing; --execute needs --yes;
-both need YOBI_HISTORY_BUCKET; reads and writes are paced; one rollback or backfill at a time per ledger.
+Safety: dry run by default (reads only the ledger); --reconcile and --verify also read Video Master and the manifest and write nothing; --execute needs
+--yes; all three need YOBI_HISTORY_BUCKET; reads and writes are paced; one rollback or backfill at a time per ledger.
 
-Exit codes: 0 dry run, or nothing failed and nothing unproven; 1 PARTIAL (something failed: re-run) or NEEDS REVIEW (unproven values left);
-2 a guard refused to start.
+Exit codes: 0 dry run, or nothing failed and nothing unproven (--verify: and nothing left to remove); 1 PARTIAL (something failed: re-run), NEEDS REVIEW
+(unproven values left) or NOT VERIFIED; 2 a guard refused to start.
 """
 
 from __future__ import annotations
@@ -66,6 +67,10 @@ STATUS_COMPLETE = "COMPLETE"
 STATUS_RECONCILED = "RECONCILED (nothing was written)"
 STATUS_PARTIAL = "PARTIAL (re-run --execute)"
 STATUS_NEEDS_REVIEW = "NEEDS REVIEW (unproven values were left in place)"
+STATUS_VERIFIED = "VERIFIED (nothing of this ledger is left to remove)"
+STATUS_NOT_VERIFIED = "NOT VERIFIED (run --execute, then --verify again)"
+NOT_FINAL_NOTE = ("Not final yet: a history-writer run that read an item before its removal can store it again. After the next daily pipeline run "
+                  "--verify.")
 
 
 @dataclass(frozen=True)
@@ -149,7 +154,10 @@ def decide(entry: LedgerEntry, stored: StoredStart, manifest_value: str | None, 
             return Decision("removedUnproven", remove_master=True, clear_manifest=in_manifest, settled=True)
         return Decision("unproven")
     if entry.state == STATE_ROLLED_BACK:
-        return Decision("alreadyRolledBack")
+        # A late manifest write (the daily collector or history worker) can bring the copy back after Video Master was cleaned. It is ours to clear only
+        # if this value was confirmed as this tool's; an entry settled because its write never landed may see another writer's start there.
+        late_copy = in_manifest and entry.confirmed
+        return Decision("alreadyRolledBack", clear_manifest=late_copy, settled=late_copy)
     if entry.state in _CONFIRMED_STATES:
         return Decision("alreadyGone", clear_manifest=in_manifest, settled=True)
     if in_manifest:
@@ -182,7 +190,7 @@ def run_rollback(
     outcomes: Counter[str] = Counter()
     unproven: list[dict[str, str]] = []
     summary: dict[str, Any] = {"planned": sum(map(len, by_shard.values())), "failed": 0, "manifestFailed": 0,
-                               "manifestShardsPatched": 0, "manifestEntriesCleared": 0}
+                               "manifestShardsPatched": 0, "manifestEntriesCleared": 0, "pendingChanges": 0}
 
     def failed(video_id: str, what: str, exc: Exception | None = None) -> None:
         """Report one video's failed step and count it."""
@@ -212,6 +220,7 @@ def run_rollback(
                                  "storedIn": "videoMaster" if stored.value == entry.actual_start_at else "manifestOnly"})
         if not execute:
             outcomes.update(decision.outcome for _entry, _stored, decision in decided)
+            summary["pendingChanges"] += sum(d.remove_master or d.clear_manifest for _entry, _stored, d in decided)
             continue
         if ledger is not None:  # recorded BEFORE the changes: a stopped run still knows these are its own to finish
             ledger.append({"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": STATE_REMOVING}
@@ -279,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", required=True, help="The ledger the backfill wrote (this tool records its progress in it).")
     parser.add_argument("--reconcile", action="store_true", help="Read Video Master and the manifest and report what --execute would do. Writes nothing.")
     parser.add_argument("--execute", action="store_true", help="Remove this ledger's values. Without it nothing is written.")
+    parser.add_argument("--verify", action="store_true",
+                        help="Read only, like --reconcile, but succeed only when nothing of this ledger is left to remove. Finishes a rollback.")
     parser.add_argument("--yes", action="store_true", help="Required with --execute: confirm production writes.")
     parser.add_argument("--remove-unproven", action="store_true",
                         help="Also remove recorded values that carry no run id. Check the listed videos first: another writer may have stored them.")
@@ -290,14 +301,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_writes_per_second <= 0 or args.max_reads_per_second <= 0:
         print("--max-writes-per-second and --max-reads-per-second must be positive.")
         return 2
-    if args.execute and args.reconcile:
-        print("Choose --reconcile or --execute (nothing was written).")
+    if args.execute + args.reconcile + args.verify > 1:
+        print("Choose one of --reconcile, --execute or --verify (nothing was written).")
         return 2
     if args.execute and not args.yes:
         print("Refusing to write without --yes (nothing was written).")
         return 2
     bucket_name = os.environ.get("YOBI_HISTORY_BUCKET")
-    if (args.execute or args.reconcile) and not bucket_name:
+    reads = args.reconcile or args.verify
+    if (args.execute or reads) and not bucket_name:
         print("YOBI_HISTORY_BUCKET is not configured; refusing to run.")
         return 2
     try:
@@ -306,12 +318,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"The ledger cannot be used ({exc}); nothing was written.")
         return 2
 
-    mode = "EXECUTE (writes)" if args.execute else "RECONCILE (reads, no write)" if args.reconcile else "DRY RUN (ledger only)"
+    mode = "EXECUTE (writes)" if args.execute else "VERIFY (reads, no write)" if args.verify else "RECONCILE (reads, no write)" if reads else "DRY RUN (ledger only)"
     print(f"=== F37 actual-start rollback -- {mode} ===")
     print(f"ledgerEntries: {len(entries)}")
     for state, count in sorted(Counter(entry.state for entry in entries).items()):
         print(f"  recorded {state}: {count}")
-    if not (args.execute or args.reconcile):
+    if not (args.execute or reads):
         print("\nRESULT: DRY RUN")
         return 0
     from tracking.tracking_manifest import S3TrackingManifestStore
@@ -326,12 +338,17 @@ def main(argv: list[str] | None = None) -> int:
         write_pacer=Pacer(args.max_writes_per_second),
     )
     clean = summary["status"] == STATUS_COMPLETE
-    if clean and not args.execute:
+    if args.verify:
+        clean = clean and summary["pendingChanges"] == 0
+        summary["status"] = STATUS_VERIFIED if clean else STATUS_NOT_VERIFIED
+    elif clean and not args.execute:
         summary["status"] = STATUS_RECONCILED
     _print_summary(summary)
     if args.report_file:
         Path(args.report_file).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
     print(f"\nRESULT: {summary['status']}")
+    if args.execute and (summary["removed"] or summary["removedUnproven"] or summary["manifestEntriesCleared"]):
+        print(NOT_FINAL_NOTE)
     return 0 if clean else 1
 
 

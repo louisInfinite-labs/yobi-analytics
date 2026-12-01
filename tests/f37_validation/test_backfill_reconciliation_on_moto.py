@@ -17,7 +17,7 @@ from scripts.backfill.backfill_video_actual_start import Checkpoint, Ledger, row
 from stores import dynamodb_store
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video
 from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
-from tracking.tracking_manifest import S3TrackingManifestStore, patch_shard
+from tracking.tracking_manifest import S3TrackingManifestStore, patch_shard, publish_tracking_manifest
 from tracking.video_master import Video
 
 START = "2024-03-14T16:30:00+00:00"
@@ -553,7 +553,66 @@ def test_unproven_values_make_the_command_exit_1(world, tmp_path, capsys):
     assert "NEEDS REVIEW" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("argv", [["--execute", "--yes", "--reconcile"], ["--max-reads-per-second", "0"]])
+def test_a_value_restored_after_the_rollback_is_caught_by_verify(world, tmp_path, capsys):
+    """A writer holding an older read puts the removed start and its run id back although the rollback reported COMPLETE: --verify refuses to call
+    the rollback finished until another --execute has removed it."""
+    _backfill(world, tmp_path)
+    path = str(tmp_path / "ledger.jsonl")
+    args = ["--ledger", path, "--max-writes-per-second", "1000", "--max-reads-per-second", "1000"]
+    assert rollback.main([*args, "--verify"]) == 1  # nothing removed yet
+    stale = dynamodb_store.get_video(IDS[0])  # read before the removal
+
+    assert rollback.main([*args, "--execute", "--yes"]) == 0
+    assert rollback.NOT_FINAL_NOTE in capsys.readouterr().out
+    assert rollback.main([*args, "--verify"]) == 0
+    dynamodb_store.upsert_videos([stale])  # the late whole-item write
+
+    data, ledger = _everything(world), (tmp_path / "ledger.jsonl").read_bytes()
+    assert rollback.main([*args, "--verify"]) == 1
+    assert "NOT VERIFIED" in capsys.readouterr().out
+    assert _everything(world) == data and (tmp_path / "ledger.jsonl").read_bytes() == ledger  # --verify writes nothing
+    assert rollback.main([*args, "--execute", "--yes"]) == 0
+    assert rollback.main([*args, "--verify"]) == 0
+    assert _items()[IDS[0]].get("actualStartAt") is None
+
+
+def test_a_manifest_copy_restored_after_the_rollback_is_caught_and_cleared(world, tmp_path):
+    """A late full manifest publish from an older Video Master read brings back only the manifest copy: --verify must refuse, --execute must clear it."""
+    _backfill(world, tmp_path)
+    args = ["--ledger", str(tmp_path / "ledger.jsonl"), "--max-writes-per-second", "1000", "--max-reads-per-second", "1000"]
+    stale = dynamodb_store.load_videos()  # read before the removal
+
+    assert rollback.main([*args, "--execute", "--yes"]) == 0
+    publish_tracking_manifest(stale, S3TrackingManifestStore(BUCKET, s3_client=world))
+
+    assert _items()[IDS[0]].get("actualStartAt") is None and _manifest(world)[IDS[0]] == START
+    assert rollback.main([*args, "--verify"]) == 1
+    assert rollback.main([*args, "--execute", "--yes"]) == 0
+    assert rollback.main([*args, "--verify"]) == 0
+    assert all(_manifest(world)[video_id] is None for video_id in IDS)
+
+
+def test_a_manifest_copy_of_a_write_that_never_landed_is_not_cleared_by_a_later_run(world, tmp_path):
+    """A write that never happened is settled by the first rollback. A start a writer saves to the manifest afterwards (before its own Video Master
+    write, which is what a retry recovers from) was never this tool's, so later runs leave it."""
+
+    def throttled(video_id, start, run_id):
+        """Refuse before anything is written."""
+        raise RuntimeError("ThrottlingException")
+
+    _backfill(world, tmp_path, write_start=throttled, max_batches=1)
+    assert _rollback(world, tmp_path)["notLanded"] > 0
+    attempted = sorted(entry.video_id for entry in rollback.planned_entries(tmp_path / "ledger.jsonl"))[0]
+    patch_shard(S3TrackingManifestStore(BUCKET, s3_client=world), shard_for_video(attempted),
+                lambda entries: [replace(e, actual_start_at=START) if e.video_id == attempted else e for e in entries])
+    args = ["--ledger", str(tmp_path / "ledger.jsonl"), "--max-writes-per-second", "1000", "--max-reads-per-second", "1000"]
+
+    assert rollback.main([*args, "--verify"]) == 0
+    assert rollback.main([*args, "--execute", "--yes"]) == 0
+    assert _manifest(world)[attempted] == START
+
+
+@pytest.mark.parametrize("argv", [["--execute", "--yes", "--reconcile"], ["--verify", "--reconcile"], ["--execute", "--yes", "--verify"], ["--max-reads-per-second", "0"]])
 def test_contradictory_or_unsafe_options_are_refused(world, tmp_path, argv):
     """Exit 2, nothing read or written."""
     (tmp_path / "l.jsonl").write_text("", encoding="utf-8")

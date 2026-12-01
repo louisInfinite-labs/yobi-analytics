@@ -9,17 +9,21 @@ interface OnThisDayState {
   error: Error | null
 }
 
-/** The shortest time between the starts of two On-this-day requests. The API's rate limit is small and counts every visitor together, so a
- * held-down date step must not send one request per key repeat. The first request, and any made after a pause, starts at once. */
+/** The shortest time between the starts of two On-this-day requests, and the pause that ends a run of changes. The first request, and any made after
+ * a pause, starts at once. */
 export const MIN_REQUEST_INTERVAL_MS = 300
+/** During a run of changes closer together than that (a held-down date step) a request waits for a pause, but no longer than this after the previous
+ * one. The API's rate limit is small and counts every visitor together, and each of these requests is cancelled by the next change anyway. */
+export const RUN_REQUEST_INTERVAL_MS = 1000
 
 /** The On-this-day memories for the current creator + date + filters. `creatorId === undefined` or `enabled === false` fetches nothing.
- * One request per distinct key at most, cancelled when the key changes or the view closes, and no more often than MIN_REQUEST_INTERVAL_MS (the
+ * One request per distinct key at most, cancelled when the key changes or the view closes, and no more often than the two intervals above allow (the
  * newest key wins); there is no polling, and a response for an older key can never render (loading is derived: no result for the CURRENT key yet).
  * `currentYear` is Tokyo's current year: when it changes, the same date is asked for again. */
 export function useOnThisDay(creatorId: string | undefined, monthDay: MonthDay, filters: OnThisDayFilters, enabled: boolean, currentYear?: number) {
   const key = creatorId ? onThisDayQueryKey(creatorId, monthDay, filters, currentYear) : ""
   const lastStart = useRef(Number.NEGATIVE_INFINITY)
+  const lastChange = useRef(Number.NEGATIVE_INFINITY)
   const [state, setState] = useState<OnThisDayState | null>(null)
   const { month, day } = monthDay
   const { topic, contentType, excludeShorts } = filters
@@ -37,7 +41,11 @@ export function useOnThisDay(creatorId: string | undefined, monthDay: MonthDay, 
         },
       )
     }
-    const wait = lastStart.current + MIN_REQUEST_INTERVAL_MS - performance.now()
+    const now = performance.now()
+    const inRun = now - lastChange.current < MIN_REQUEST_INTERVAL_MS
+    lastChange.current = now
+    const pause = inRun ? Math.min(MIN_REQUEST_INTERVAL_MS, lastStart.current + RUN_REQUEST_INTERVAL_MS - now) : 0
+    const wait = Math.max(lastStart.current + MIN_REQUEST_INTERVAL_MS - now, pause)
     const timer = wait > 0 ? window.setTimeout(send, wait) : undefined
     if (timer === undefined) send()
     return () => {

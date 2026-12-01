@@ -5,6 +5,7 @@ still kept."""
 
 from __future__ import annotations
 
+import boto3
 import pytest
 from botocore.client import BaseClient
 from moto import mock_aws
@@ -15,7 +16,7 @@ from stores.history_store import shard_for_video
 from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
 from tests.tracking.test_livestream_lifecycle import _live_then_vanish, _probe, dynamo, world  # noqa: F401  (the lifecycle harness)
 from tracking.tracking_manifest import S3TrackingManifestStore
-from tracking.video_master import ACTUAL_START_WRITES_ENV, Video, actual_start_writes_enabled
+from tracking.video_master import ACTUAL_START_WRITES_ENV, Video, VideoMasterError, actual_start_writes_enabled
 
 START = "2026-11-24T10:00:00+00:00"
 OFF_VALUES = [None, "", "false", "TRUE", "True", "1", "yes", " true", "true "]
@@ -153,3 +154,41 @@ def test_the_completion_lifecycle_stores_a_start_only_when_switched_on(world, mo
     [video] = [v for v in dynamodb_store.load_videos() if v.video_id == "v1"]
     assert summary["confirmedCompleted"] == ["v1"]
     assert video.live_status == "completed" and video.actual_start_at == expected
+
+
+def test_switched_off_an_observed_start_never_reaches_the_manifest_even_without_a_master_row(bucket, monkeypatch):
+    """The pre-write manifest save must see no start while off: here no Video Master write follows that could overwrite one."""
+    _set(monkeypatch, None)
+    dynamodb_store.upsert_videos([_stream()])
+    publish_manifest_from_master(bucket)
+    boto3.resource("dynamodb").Table(dynamodb_store.VIDEO_MASTER_TABLE).delete_item(Key={"videoId": "ls-switch"})
+
+    _daily_run(bucket, monkeypatch)
+
+    assert _manifest_start() is None
+
+
+@pytest.mark.parametrize("value", ["true"])
+def test_rows_written_before_a_failed_conditional_put_still_reach_the_manifest(bucket, monkeypatch, value):
+    """A throttled guarded write fails the shard; the rows the batch already wrote are mirrored first, because a retry skips them."""
+    _set(monkeypatch, value)
+    plain_id = next(f"up-{n}" for n in range(10_000) if shard_for_video(f"up-{n}") == shard_for_video("ls-switch"))
+    plain = Video(video_id=plain_id, creator_id=CREATOR, title="u", published_at="2026-11-24T09:00:00+00:00", activity_state="Hot", topic="chatting")
+    dynamodb_store.upsert_videos([_stream(), plain])
+    publish_manifest_from_master(bucket)
+
+    def throttled(*args, **kwargs):
+        """The conditional write is refused by the table."""
+        raise VideoMasterError("throttled")
+
+    monkeypatch.setattr(dynamodb_store, "put_video_if_live_state_unchanged", throttled)
+    observations = {
+        "ls-switch": {"title": "t", "publishedAt": "2026-11-24T09:00:00Z", "viewCount": 5, "contentType": "live", "liveStatus": "completed"},
+        plain_id: {"title": "u", "publishedAt": "2026-11-24T09:00:00Z", "viewCount": 5, "contentType": "upload", "liveStatus": None},
+    }
+    with pytest.raises(VideoMasterError):
+        run_daily_shards(bucket, monkeypatch, observations, yesterday_in_tokyo())
+
+    entries = {e.video_id: e for e in S3TrackingManifestStore(BUCKET).read_shard(shard_for_video(plain_id))}
+    assert dynamodb_store.get_video(plain_id).content_type == "upload"
+    assert entries[plain_id].content_type == "upload"

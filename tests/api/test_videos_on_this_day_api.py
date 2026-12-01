@@ -210,6 +210,16 @@ def test_a_current_leap_day_is_excluded_and_an_earlier_one_is_not(monkeypatch):
     assert _ids(_at("2029-01-01T00:00:00+00:00", 2, 29)) == [["leap2028"], ["leap2024"]]
 
 
+def test_a_row_of_another_creator_in_the_stored_result_is_never_served(monkeypatch):
+    """Only the requested creator's rows are listed or counted, even if the stored object holds someone else's."""
+    stray = {**_upload("stray", "2024-03-15T10:00:00+00:00"), "creatorId": "someone-else"}
+    undated_stray = {**_live("stray-live", None), "creatorId": "someone-else"}
+    _wire(monkeypatch, [_upload("own", "2024-03-15T10:00:00+00:00"), stray, undated_stray])
+    result = _query(3, 15)
+    assert _ids(result) == [["own"]]
+    assert (result["total"], result["coverage"]["catalogRows"], result["coverage"]["undatedLivestreams"]) == (1, 1, 0)
+
+
 def test_duplicates_are_returned_once(monkeypatch):
     """A repeated videoId is listed once."""
     row = _live("dup", "2024-03-15T10:00:00+00:00")

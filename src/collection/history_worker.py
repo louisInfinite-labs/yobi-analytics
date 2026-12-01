@@ -223,9 +223,19 @@ def collect_history_shard(
         baselines = _build_scheduler_baselines(
             fresh_rows, video_master_store=video_master_store, actual_start_by_video=actual_start_by_video
         )
-        scheduler_updates = _write_scheduler_updates(baselines, video_master_store=video_master_store)
-        if scheduler_updates:
-            _patch_manifest_activity_states(manifest_store, shard=shard, updates=scheduler_updates)
+        applied: list[Video] = []
+        try:
+            _write_scheduler_updates(baselines, video_master_store=video_master_store, applied=applied)
+        except Exception:
+            # A retry skips rows already written (their last_checked_at is current), so only this can mirror them. The write error stays the one raised.
+            if applied:
+                try:
+                    _patch_manifest_activity_states(manifest_store, shard=shard, updates=applied)
+                except Exception as patch_error:  # noqa: BLE001 - reported, never allowed to replace the write error
+                    print(f"Warning: shard {shard:02d}: the manifest patch after a failed write also failed: {patch_error}")
+            raise
+        if applied:
+            _patch_manifest_activity_states(manifest_store, shard=shard, updates=applied)
     return ShardCollectionResult(
         collection_date=collection_date,
         shard=shard,
@@ -594,9 +604,10 @@ def _live_state_can_still_change(existing: Video, update: Video) -> bool:
 
 
 def _write_scheduler_updates(
-    baselines: list[tuple[Video, Video]], *, video_master_store: VideoMasterStore
+    baselines: list[tuple[Video, Video]], *, video_master_store: VideoMasterStore, applied: list[Video] | None = None
 ) -> list[Video]:
-    """Write each scheduler update and return the ones that were applied (what the manifest must mirror).
+    """Write each scheduler update and return the ones that were applied (what the manifest must mirror). They are also added to `applied` as they
+    land, so a caller still knows them when a later write raises.
 
     Updates that no other writer can touch go out in the same one batched put as always. A livestream whose status or start can still be written by
     the completion lifecycle or the backfill goes through the store's conditional put, so a write that landed between this worker's read and its put
@@ -606,11 +617,13 @@ def _write_scheduler_updates(
     With the writer switch off (actual_start_writes_enabled) every update goes out in that batch, as before F37. Switch this function on before any other
     writer of starts (completion lifecycle, backfill) and off after them, so a start they write is always protected.
     """
+    applied = [] if applied is None else applied
     if not actual_start_writes_enabled():
         updates = [update for _existing, update in baselines]
         if updates:
             video_master_store.upsert_videos(updates)
-        return updates
+            applied.extend(updates)
+        return applied
     require_conditional_write_support(video_master_store)
     guarded_put = getattr(video_master_store, "put_video_if_live_state_unchanged", None)
     plain: list[Video] = []
@@ -620,7 +633,6 @@ def _write_scheduler_updates(
             guarded.append((existing, update))
         else:
             plain.append(update)
-    applied: list[Video] = []
     if plain:
         video_master_store.upsert_videos(plain)
         applied.extend(plain)

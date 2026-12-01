@@ -163,12 +163,14 @@ class Pacer:
 
 @dataclass(frozen=True)
 class LedgerEntry:
-    """What a ledger knows about one (videoId, value): its newest state and every backfill run that tried to write it."""
+    """What a ledger knows about one (videoId, value): its newest state, every backfill run that tried to write it, and whether it was ever confirmed
+    as this tool's own (recorded "written", or the rollback began removing it)."""
 
     video_id: str
     actual_start_at: str
     state: str
     run_ids: frozenset[str] = frozenset()
+    confirmed: bool = False
 
 
 class Ledger:
@@ -227,10 +229,11 @@ class Ledger:
             state, run_id = record["state"], record.get("runId")
             previous = found.get(key)
             run_ids = (previous.run_ids if previous else frozenset()) | ({run_id} if run_id else set())
+            confirmed = state in ("written", "removing") or bool(previous and previous.confirmed)
             # A later run's "rejected" or "failed" must not hide that this exact value was written (or that its removal had begun).
             if previous and previous.state in ("written", "removing") and state in ("intent", "rejected", "failed"):
                 state = previous.state
-            found[key] = LedgerEntry(key[0], key[1], state, frozenset(run_ids))
+            found[key] = LedgerEntry(key[0], key[1], state, frozenset(run_ids), confirmed)
         return found
 
     @staticmethod
