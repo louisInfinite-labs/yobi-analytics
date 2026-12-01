@@ -18,7 +18,7 @@ settled against the real service. **This does not make F37 ready for Production.
 | # | Severity | Finding (as confirmed on `292ad69`) | Resolution | State |
 |---|---|---|---|---|
 | F1 | Medium (release safety) | The data-writing code had no on/off switch: deploying it started storing starts, changed how livestream rows are written and needed `dynamodb:PutItem` | [Writer switch](f37-writer-switch.md), off unless exactly `true`; proven on a built package and on candidates built on the live packages | fixed, not deployed |
-| F2 | Low | Backfill rollback skipped a write that succeeded but whose answer was lost (`failed`; a resent one could be `rejected`) | Each backfill write stores its run id with the start; the rollback reads every value back and removes exactly its own, whatever the ledger recorded. A resent identical write now succeeds. Details: [backfill plan](f37-backfill-plan.md), "Rollback" | fixed, not deployed |
+| F2 | Low | Backfill rollback skipped a write that succeeded but whose answer was lost (`failed`; a resent one could be `rejected`) | Each backfill write stores its run id with the start, and the manifest copy carries it; the rollback reads every copy back and removes only those with its own run ids, whatever the ledger recorded. A resent identical write now succeeds. Details: [backfill plan](f37-backfill-plan.md), "Rollback" | fixed, not deployed |
 | F3 | Low (documentation) | The Stage A rollback left the new route's throttle setting on the stage | [Checklist](f37-stage-a-checklist.md) "Rollback" removes it | fixed (rehearsed 2026-11-30 against a fake `aws`) |
 | F4 | Low (was informational) | A stored time without a UTC offset was **read as the server's local time**, which could put a video on a day nobody recorded; beside a normal time on the same day it also made the creator's On this day answer 500 | Such a time, a date without a time and years 1 and 9999 are undated and counted in the coverage note. Stored values are never rewritten; the writers already refused them; the backfill dry run counts them (`completedWithUnusableStart`) | fixed, not deployed |
 
@@ -26,10 +26,12 @@ F4 severity was raised after the closer look: the wrong date needed only one suc
 
 ## What the F2 fix does not do (accepted limits, for the reviewer)
 
-- A value that carries no run id is never removed automatically, even when the ledger says `written`: the history worker or lifecycle may have stored the
-  same time. It is listed (`NEEDS REVIEW`) and removed only with `--remove-unproven`.
-- Ownership survives only if every writer that replaces a whole item keeps `actualStartBackfillRun`. The only such rewriter of existing items is the history
-  worker; its two candidates keep it (58 of 58 over two runs). A package built from older code would drop it, and today's live package drops the start too.
+- A copy that carries no run id is **never** removed, even when the ledger says `written`: the history worker or lifecycle may have stored the same time.
+  Unless every write of it was refused, it is ambiguous: listed (`NEEDS REVIEW`), blocking `--verify` until a person records that it stays. No option
+  removes it.
+- Ownership survives only if every writer that replaces a whole item or manifest entry keeps `actualStartBackfillRun`. The writer candidates built from
+  this code keep it. A package built from older code would drop it (its values then stay), and today's live packages drop the start too.
+- The ledger is the evidence: a file that is not a ledger of this bucket and table is refused. Whole lines cut from its end cannot be detected.
 - A history worker that read an item before its removal can write the value and id back, although the run that removed it reported `COMPLETE`. Nothing
   prevents the window: a rollback is finished only when `--verify`, run after the next daily pipeline, passes.
 - The tools were exercised only on simulated AWS. The rollback needs `dynamodb:GetItem` in addition to `UpdateItem` (not verified).
@@ -55,7 +57,7 @@ F4 severity was raised after the closer look: the wrong date needed only one suc
 | App | No HTML injection sinks added; requests are anonymous `GET`s without headers; at most one per 300 ms (about one a second while a date step is held down); the feature is off unless the build sets `VITE_ON_THIS_DAY_ENABLED=true` |
 | Backfill guards | Dry run by default; writes need `--execute --yes --writers-deployed` and a bucket name; conditional, never overwrites; paced; ledger written before each write |
 | Packaging | The API builder refuses any base but the pinned live package, changes two files by insertion only, adds none. Neither changed file writes anything |
-| New attribute | `actualStartBackfillRun` appears in no API answer and not in the manifest or ranking results; the pre-F37 code reads a record that carries it |
+| New attribute | `actualStartBackfillRun` (Video Master attribute and tracking manifest column) appears in no API answer or ranking result; the pre-F37 code reads data that carries it |
 | CI | `pull_request` to `develop` only, `contents: read`, no secrets, credentials not persisted, no deploy step |
 | Public repository hygiene | No key, account id, e-mail address or local path found in added lines by pattern search |
 | Dependencies | No change to Python or npm dependency files |

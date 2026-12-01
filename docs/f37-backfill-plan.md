@@ -18,13 +18,13 @@ On this day dates a livestream only by its real start (`actualStartAt`). The bac
 | Duplicate rows | Planned, requested and written once |
 | Existing start | Never overwritten: the update is conditional on there being none (the only exception: the same run's same write arriving twice) |
 | Stored start without a UTC offset | Left as it is, not eligible, shown as undated; counted as `completedWithUnusableStart` |
-| Proof of who wrote | The same update stores `actualStartBackfillRun`, the run's id; the ledger records it before the write |
+| Proof of who wrote | The same update stores `actualStartBackfillRun`, the run's id; the ledger records it before the write; the manifest copy carries it too |
 
 ## Gates before the first write
 
 1. **The start-preserving writer functions are live** (release plan stage B: B0 to B3). Older packages erase stored starts. `--execute` refuses without
    `--writers-deployed`; the flag is your confirmation, the script cannot check it. The packages must be built from code that keeps
-   `actualStartBackfillRun`, or the rollback cannot prove which values are the backfill's. Once starts exist, never return the collector or history worker to the
+   `actualStartBackfillRun` in Video Master **and in the tracking manifest**, or the rollback cannot prove which values are the backfill's and leaves them. Once starts exist, never return the collector or history worker to the
    packages that are live today. The history worker must also be **storing starts** (its [writer switch](f37-writer-switch.md) on):
    otherwise its batched write can replace a start the backfill writes between the worker's read and its write.
 2. **Permissions** of the identity that runs it (not verified): on `YobiVideoMaster` `Scan`, `Query` (and its
@@ -69,6 +69,10 @@ eligible and does not lose the others. Five consecutive batches that cannot be w
 
 ## Rollback
 
+**Who wrote a value.** The backfill, the history worker and the completion lifecycle can all store the identical time. The only proof that a stored copy
+is the backfill's is a run id of its ledger beside it (in Video Master, and in the tracking manifest, where writers carry the id along with the start).
+**The rollback removes only copies with that proof. It never removes or overwrites any other copy, and no option makes it.**
+
 Look first, from the ledger only, then against the stored data (`--reconcile` reads Video Master and the manifest and writes nothing):
 
 ```powershell
@@ -81,30 +85,41 @@ $env:YOBI_HISTORY_BUCKET = '<history bucket>'; python scripts\backfill\rollback_
 
 Then add `--execute --yes` instead of `--reconcile`. Run it while no backfill is running and outside the daily pipeline.
 
-**A rollback is not finished when `--execute` reports `COMPLETE`.** A history writer that read an item before its removal can put the value back, with
-either switch setting. Required: after the next daily pipeline run the same command with `--verify` (read only). Only `VERIFIED` (exit 0) finishes the
-rollback; on `NOT VERIFIED` run `--execute` again and verify after the following pipeline. Check any value it reports as `reobserved`. Verify **every ledger** that was used (the pilot's and each batch run's): one `--verify` covers one ledger.
-
-The rollback does **not** rely on the outcome the ledger recorded. It reads each video and removes a value only when the stored run id is one of this ledger's
-(review finding F2: a write whose answer was lost is recorded `failed`, a resent one could be `rejected`; both are found and removed).
-
-| Stored now | Rollback does |
+| A stored copy (Video Master or manifest) | Rollback does |
 |---|---|
-| the value with this ledger's run id | removes start and id, conditional on both; clears the manifest copy |
+| the value with this ledger's run id | removes start and id, conditional on both, whatever the ledger recorded (review finding F2: a write whose answer was lost is recorded `failed`) |
 | the value with another run's id | leaves it (`otherRun`): run that ledger |
-| the value with no id, or a manifest copy only, for a write never confirmed | leaves it, lists it, ends `NEEDS REVIEW` (exit 1) |
-| no value, another value, no item | nothing to remove; clears the manifest copy of a confirmed write |
-| a value stored again after this ledger rolled it back (no id) | leaves it (`reobserved`) |
+| the value with no id, where **every** run of this ledger recorded that its write was refused | leaves it (`independent`): another writer stored it first |
+| the value with no id, in any other case | **ambiguous**: leaves it, lists it, ends `NEEDS REVIEW` (exit 1); `reobserved` when it appeared after an earlier rollback |
+| the value with no id that you accepted | leaves it (`kept`) |
+| absent, or another value | nothing to do |
 
-- **Unproven values** are typically the same time stored first by the history worker or lifecycle. Check each against YouTube. `--remove-unproven` removes
-  them: only after that check.
+**Resolving ambiguous values.** Check each listed video. For those that stay, write a JSON list of `{"videoId", "actualStartAt"}` (the entries of
+`unprovenVideos` in the report that you reviewed) and record it. This writes only the ledger; it deletes nothing. It is refused unless every listed value is
+ambiguous at that moment. A later copy carrying this ledger's run id is still removed.
+
+```powershell
+python scripts\backfill\rollback_video_actual_start.py --ledger "$Run\ledger.jsonl" --accept-kept "$Run\kept.json" --yes
+```
+
+If an ambiguous value must not stay, this tool will not remove it: that is a separate, manual decision.
+
+**A rollback is not finished when `--execute` reports `COMPLETE`.** A history writer that read an item before its removal can put the value back, with
+either switch setting. Required: after the next daily pipeline run the command with `--verify` (read only). Only `VERIFIED` (exit 0) finishes the rollback,
+and it is given only when the file is a valid ledger of this bucket and table, its last line is complete, every entry has a recorded rollback or acceptance,
+nothing of the ledger is still stored and nothing is ambiguous. On `NOT VERIFIED` it prints why. Verify **every ledger** that was used (the pilot's and each
+batch run's): one `--verify` covers one ledger.
+
+- **The ledger is the evidence.** It starts with a record naming the run and the history bucket and table, and every run adds one. A file that is not such a
+  ledger (an empty file, the checkpoint, a report), a damaged one, or a ledger of other data is refused with exit 2, by the rollback and by the backfill.
+  Removing whole lines from the end of a ledger cannot be detected: keep every ledger unchanged, in a durable place, until the backfill is accepted. Without
+  it no tool here removes the values.
 - `PARTIAL` (exit 1): a read, removal or manifest patch failed. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
   stopped run is finished and a repeated one changes nothing.
-- A history worker that read an item before its removal can store the value and id again: `--verify` finds it and the next `--execute` removes it.
-- A line cut off by a stopped process is ignored and repaired; any other damaged line stops the tool before it reads or writes data.
+- A line cut off by a stopped process is ignored and repaired by `--execute`; until then `--verify` refuses. Any other damaged line stops the tool before it
+  reads or writes data.
 - Ranking results change at the next daily reducer run. A switched-on writer may observe a removed start again: switch the writers off first if the field must
-  stay absent.
-- Keep every ledger until the backfill is accepted. Without it the tool's values can still be recognised by their run id, but no tool here removes them.
+  stay absent (such a value is ambiguous and stays).
 - Last resort: point-in-time recovery of `YobiVideoMaster` into a new table, and the versioned manifest objects.
 
 ## Review notes (2026-11-30)

@@ -11,7 +11,7 @@ Durable copies of the live packages, candidates and evidence are kept outside th
 |---|---|
 | `develop` | `3526165` (PR #179 merged; tree `854cfbe`). A build of it matched Production byte for byte, 21 of 21 files (2026-11-30) |
 | F37 on GitHub | PR #176, **Draft, not merged, no independent review recorded**. CI results are on the pull request |
-| 2026-12-01 fixes | committed after `292ad69`: writer switch, backfill rollback proof (F2), offset-less timestamps (F4), tests, documents |
+| 2026-12-01 fixes | committed after `292ad69`: writer switch, backfill rollback ownership and verification, offset-less timestamps (F4), tests, documents |
 | Production website | Hosting `da73b2a92d814483` (read 2026-11-30). F37 absent |
 | Test site | Hosting `ba349e0d76aa88a1`, F37 switched on, **synthetic data**; built before the 2026-12-01 fixes |
 | Production API and functions | nothing of F37 deployed |
@@ -36,7 +36,7 @@ Nothing here is authorized by this document. Do one step at a time; a failed pas
 | 8 | Real-data acceptance, uploads (R1 to R7) | owner | every row passes | delete the route |
 | 9 | Writer functions rebuilt from the merged head and deployed **with the switch off** | Production function approval, after step 4 | Stage B gates; no `actualStartAt` appears | that function's previous package |
 | 10 | Switch on: history worker, watch one daily pipeline; then lifecycle | Production function approval | gates; no throttles, no "kept changing" warnings | switch off: lifecycle first, then history worker |
-| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first; finished only when `--verify` passes after the next daily pipeline) |
+| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first; removes only values it can prove; finished only when `--verify` passes after the next daily pipeline) |
 | 12 | Real-data acceptance, livestreams (R1 to R9) | owner | every row passes | as step 10 or 11 |
 | 13 | Production website with `VITE_ON_THIS_DAY_ENABLED=true` | Production Hosting approval; parity re-check first | site checks pass | Hosting rollback, or rebuild without the variable |
 
@@ -261,16 +261,17 @@ rollback prefix.
 Windows: history-worker and ranking-reducer outside 17:30-18:30 JST; collector between discovery windows; lifecycle any time, then watch two 5-minute cycles.
 One function per window.
 
-CodeSha256 of the local builds of 2026-12-01 (the 2026-12-01 source on the saved 2026-11-26 live packages). **Rebuild from the merged head before any
-upload** and compare; earlier hashes (`9QHW...`, `tFBT...`, `/asu...`, `FyjC...`, `i2WX...`) are packages without the switch: never upload them.
+CodeSha256 of the local builds of 2026-12-01 that keep the backfill's run id in the manifest (this source on the saved 2026-11-26 live packages).
+**Rebuild from the merged head before any upload** and compare. Every earlier build is outdated: never upload one (`9QHW...`, `tFBT...`, `/asu...`,
+`FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest).
 
 | Candidate | CodeSha256 |
 |---|---|
-| collector-b0 | `DYrsZhM7l6wHx/VQxtydrjhROCNCVg6vgIxWpB1WIwg=` |
-| history-worker-b0 | `TF2i2m1VI4NK+jwyOcW34/nbncgEzthvVRQdCXsXWxs=` |
-| ranking-reducer-full | `/WVLUQrBoysSgd7b48TKr7/kVRrAY5r+6zpW0AfeF+A=` |
-| history-worker-full | `7p+6pdnuYV4Lim+D57XfEStZ6JL0z5GtpRnW3sOM3gI=` (rebuilt after the review fixes to the history worker; `mXpB...` is outdated) |
-| livestream-lifecycle-full | `ocZIMKyThJ7dxQ0wEVDKnyd9WDkitFUnGfXvgy0f/Ic=` |
+| collector-b0 | `xRaFc5EmSySYLN35GHN4A95CuYYjm2eXBxmRL9f9mF4=` |
+| history-worker-b0 | `NdJCmfzKQ5hksCZbnqE8DOBsCKgmkJbfm6zTa7q/95c=` |
+| ranking-reducer-full | `YgKSIgQQrf+7FXmlBxFElbJ63Q1Ywf6ouxyczhPSfeM=` |
+| history-worker-full | `om6sp0rnJ91JApi6+sA8L1uVAAObIcXybiPFwATG8C4=` |
+| livestream-lifecycle-full | `e02baFP1MgGuecZjfr9gfgsEvXaUiLEulnKypUTwAlo=` |
 
 The Stage B builder script is kept outside the repository.
 
@@ -302,7 +303,7 @@ Gate after each step (stop and roll back that function on any failure):
 - Once any start exists (writers switched on, or a backfill), **never** return history-worker or collector to the current live packages: measured offline on the live code, the history worker erased 58/58 stored
   starts from Video Master and the manifest. A collector discovery erases the starts in every manifest shard it patches (58/58 when every shard received a new
   video; 5/58 in a run of the real entry point that added 4 videos). Their B0 packages erased 0 (repeated on 2026-12-01 with the new builds, which also
-  keep the backfill's run id).
+  keep the backfill's run id in Video Master and in the manifest).
 - The reducer and the lifecycle never rewrite stored records, so their live packages remain safe rollback targets (measured: 0 erased).
 - Do not run a manifest-writing maintenance script (topic, title or classification backfills) from a checkout older than this branch once starts exist.
 - Any later patch release must start from the then-current live package.
