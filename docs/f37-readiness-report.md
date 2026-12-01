@@ -1,6 +1,35 @@
-# F37 "On this day": final release preparation report (2026-11-30 JST)
+# F37 "On this day": release preparation report (2026-11-30 JST)
 
-This records the state **before** the Git integration that followed the same day. For commits and CI results, see the pull request.
+## Current state (after the blocker fixes, 2026-12-01)
+
+| Question | Answer |
+|---|---|
+| Git | PR #179 merged into `develop` (`3526165`). PR #176 Draft, not merged. The 2026-12-01 fixes are committed after `292ad69` |
+| CI | passed on `292ad69` (run 46403870836); the result for the later commits is on the pull request |
+| Production website | `da73b2a92d814483` (read 2026-11-30); F37 absent |
+| Test site | `ba349e0d76aa88a1`, F37 on, **synthetic data**, built before the fixes |
+| Code findings | F1 to F4 [fixed](f37-security-review.md), not deployed; the review is not independent |
+| IAM permissions | **not verified** |
+| Ready for independent review? | **Yes**, once CI passes on the pushed head; the review must name that commit |
+| Ready for a Production release? | **No.** Independent review, IAM verification, API deployment, real-API and real-data checks are open |
+
+The remaining order is in [the release plan](f37-release-plan.md), "Safe sequence from here".
+
+### Local verification of 2026-12-01 (simulated AWS, no network)
+
+| Check | Result |
+|---|---|
+| Backend: everything under `tests/` except the untracked local harness | **4,976 passed, 0 failed, 3 skipped** (2 need POSIX, 1 a source file only on `develop`) |
+| Frontend unit tests | 3,936 passed, 1 failed (`creatorDisplayOrderParity`, known, not in CI's list) |
+| Type check, lint | passed; lint without errors |
+| Browser: safety guard / On this day / against the real backend code | 15 of 15 / 57 of 57 / 66 of 66. The last suite first ran 63 of 66: one keyboard test pressed "down" on December, the last month; the test now presses "up" then |
+| Rebuilt packages against today's live packages, switch unset and on | all checks passed; with data holding starts, the new writer packages keep all of them and the backfill run ids |
+| API release package, 1,051 requests per data set | same answers as the branch, no server error, only read calls; the app's request code read the successful answers |
+| Deliberately broken safety lines (15) | each caught by a test (one needed a new test) |
+
+---
+
+Everything below records the state **before** the Git integration and is kept as history.
 
 ## Verdict
 
@@ -112,4 +141,4 @@ The exact steps are in the two plans.
 | 2026-11-29 16:09 | `24bb92e484929063` | `20261129T155501Z` | F37 readiness fixes (rollback target) |
 | 2026-11-30 01:27 | `9ae5802ffce31101` | `20261130T011353Z` | **Current** |
 
-Evidence, scripts and backups: `Documents\oshiyobi-f37-final-2026-11-30\`.
+Evidence, scripts and backups are kept outside the repository.

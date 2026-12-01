@@ -1,6 +1,19 @@
-# F37 and Oshi Status / SEO: Git release plan (proposal; nothing here has been run)
+# F37 and Oshi Status / SEO: Git release plan
 
-Every step that commits, pushes, opens or updates a pull request, triggers CI or merges needs your approval. Facts below were read on 2026-11-30.
+## Status (2026-12-01): steps 1 to 3 are done; step 4 is open
+
+| Step | Result |
+|---|---|
+| 1. Oshi Status / SEO | PR #179, merged into `develop` with merge commit `3526165` (tree `854cfbe`) |
+| 2. F37 commits | on `feat/f37_actual_start_on_this_day`, up to `3ef961c` |
+| 3. `develop` into F37 | merge commit `292ad69` (tree `e3f3647`), pushed; CI run 46403870836 passed |
+| 3a. Release blockers (writer switch, F2, F4) | committed after `292ad69` (approved 2026-12-01): one commit for code, tests and the CI list, one for the documents. CI results are on the pull request |
+| 4. Review and merge PR #176 | **open**: Draft, no independent review recorded |
+
+Left out of Git on purpose and kept on disk: `HOMEPAGE_SWITCH_DEFAULT_MAIN_OSHI.txt`, `tests/f37_test_backend/`.
+
+Every step that commits, pushes, opens or updates a pull request, triggers CI or merges needs your approval. The rest of this page is the original plan,
+with facts read before it ran.
 
 ## Where the work is now
 
@@ -24,9 +37,9 @@ No file is changed by more than one of the three. A rehearsal in a throwaway cop
 ## Step 0: backup (changes nothing in Git)
 
 ```powershell
-$Backup = "$HOME\Documents\oshiyobi-git-backup-$(Get-Date -Format yyyyMMdd-HHmm)"; New-Item -ItemType Directory $Backup | Out-Null
+$Backup = "$env:F37_WORK\git-backup-$(Get-Date -Format yyyyMMdd-HHmm)"; New-Item -ItemType Directory $Backup | Out-Null
 foreach ($Tree in 'yobi-analytics', 'yobi-analytics-oshi-status-text') {
-  $Path = "$HOME\Documents\$Tree"
+  $Path = Join-Path $env:F37_CHECKOUTS $Tree
   git -C $Path diff --binary HEAD "--output=$Backup\$Tree.patch"
   git -C $Path ls-files --others --exclude-standard | Set-Content "$Backup\$Tree.untracked.txt"
   if (Get-Content "$Backup\$Tree.untracked.txt") { tar -C $Path -cf "$Backup\$Tree.untracked.tar" -T "$Backup\$Tree.untracked.txt" }
@@ -34,7 +47,7 @@ foreach ($Tree in 'yobi-analytics', 'yobi-analytics-oshi-status-text') {
 Get-ChildItem $Backup
 ```
 
-The patch holds changes to tracked files; the archive holds new files. Ignored files (such as `.env`) are in neither.
+`F37_WORK` is a folder outside the repository; `F37_CHECKOUTS` is the folder holding both checkouts. The patch holds changes to tracked files; the archive holds new files. Ignored files (such as `.env`) are in neither.
 
 ## Step 1: Oshi Status / SEO, its own pull request (recommended first)
 
@@ -48,19 +61,19 @@ It is already accepted on the Test site and does not depend on F37.
 If SourceTree does not open that folder (it is a linked worktree), these are the same actions:
 
 ```powershell
-git -C "$HOME\Documents\yobi-analytics-oshi-status-text" add -u
+git -C "$env:F37_CHECKOUTS\yobi-analytics-oshi-status-text" add -u
 ```
 
 ```powershell
-git -C "$HOME\Documents\yobi-analytics-oshi-status-text" status --short
+git -C "$env:F37_CHECKOUTS\yobi-analytics-oshi-status-text" status --short
 ```
 
 ```powershell
-git -C "$HOME\Documents\yobi-analytics-oshi-status-text" commit -m "fix(oshi-status): remove the explanatory text and update the Home title"
+git -C "$env:F37_CHECKOUTS\yobi-analytics-oshi-status-text" commit -m "fix(oshi-status): remove the explanatory text and update the Home title"
 ```
 
 ```powershell
-git -C "$HOME\Documents\yobi-analytics-oshi-status-text" push -u origin fix/oshi_status_explanatory_text
+git -C "$env:F37_CHECKOUTS\yobi-analytics-oshi-status-text" push -u origin fix/oshi_status_explanatory_text
 ```
 
 ## Step 2: commit F37 on its existing branch
@@ -81,8 +94,7 @@ In this folder, on `feat/f37_actual_start_on_this_day`. Suggested groups (one co
 | `HOMEPAGE_SWITCH_DEFAULT_MAIN_OSHI.txt` | Your own file, not part of F37 |
 | `tests/f37_test_backend/` | Harness of the cancelled separate AWS test environment; no CI job or committed file needs it. Includes a saved Holodex response. Keep or delete later |
 
-The exact file lists of the rehearsal are in `Documents\oshiyobi-f37-final-2026-11-30\evidence\release-files\` (`commit-tracked.txt` lists everything changed since
-the branch base, including what is already committed; `commit-new.txt` the new files). Afterwards, only the two left-out paths may remain:
+The exact file lists of the rehearsal are kept outside the repository. Afterwards, only the two left-out paths may remain:
 
 ```powershell
 git status --short
@@ -104,8 +116,8 @@ Expected: no conflict. If there is one, stop (`git merge --abort`) and report it
 
 ## Step 4: review and merge PR #176
 
-1. Update the title and description: public read access, earlier calendar years only, switch off by default, nothing deployed.
-2. CI must pass on the new head. **It has never run on this code, and never on Linux for these changes.**
-3. Review, then take it out of Draft and merge into `develop`.
+1. Check the title and description: public read access, earlier calendar years only, website switch off by default, nothing deployed.
+2. Confirm CI on the head that includes the [writer switch](f37-writer-switch.md) and the other step 3a fixes.
+3. Have it reviewed by someone who did not write it, then take it out of Draft and merge into `develop`.
 
 Merging deploys nothing. The Production release is a separate approval: [f37-release-plan.md](f37-release-plan.md). Keep both folders until both merges are done.

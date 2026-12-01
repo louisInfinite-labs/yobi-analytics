@@ -17,7 +17,17 @@ authorizer or integration. Run from the repository root in PowerShell 7. Stop at
 | HTTP API `yobi-analytics-http-api` | One added route, `GET /creators/{creatorId}/videos/on-this-day`, on the existing integration |
 | Artifacts bucket | Two added objects (candidate and rollback copy) |
 
-Unchanged: role, environment, timeout, memory, concurrency, schedules, CORS, throttle, the 35 routes, the other six functions, tables, history bucket, Hosting.
+Unchanged: role, environment, timeout, memory, concurrency, schedules, CORS, the stage's default throttle, the 35 routes, the other six functions, tables,
+history bucket, Hosting.
+
+**Why this cannot start data writing:**
+
+| Guard | Detail |
+|---|---|
+| The package holds no F37 writer code | It is the live API package with `api_handler.py` and `read_api.py` changed by insertion only; the history worker, lifecycle, store and manifest files in it are the live ones. The inserted code reads one stored result |
+| Only one function is named | Every changing command below targets `yobi-analytics-api`; `Save-State` records all seven functions and gate C fails if another one changed |
+| No Terraform, no other packager | Do **not** run `terraform apply` (its route list already holds this route, among unapplied drift), `scripts/deploy/package_lambda.py` or a fleet deployment: a package built from the repository's `src` contains the writer code |
+| Proof before upload | Step 2 stops unless the candidate was built from the pinned live package; its summary must show exactly the two edited files and `added: []` |
 
 The live CORS rule, read 2026-11-26: origins `*`; methods `GET`, `POST`, `PUT`, `DELETE`; headers `content-type`, `x-admin-key`, `x-client-secret` (the same as
 `terraform/api_gateway.tf`). A browser's cross-origin `GET` is allowed by it as it stands. If step 0 finds anything different, stop: do not change CORS.
@@ -35,7 +45,8 @@ $env:AWS_DEFAULT_REGION = 'ap-northeast-1'
 $Account = aws sts get-caller-identity --query Account --output text
 $Fn = 'yobi-analytics-api'; $ApiName = 'yobi-analytics-http-api'; $Route = 'GET /creators/{creatorId}/videos/on-this-day'
 $LiveSha = 'pL09eMM8LKAeCR8FQplB6EGBHt9RGX5KV55VK+lNsIA='
-$Work = "$HOME\Documents\oshiyobi-f37-api-release"; New-Item -ItemType Directory -Force $Work, "$Work\rollback" | Out-Null   # outside the repository
+if (-not $env:F37_WORK) { throw 'Set $env:F37_WORK to a folder outside the repository.' }
+$Work = "$env:F37_WORK\api-release"; New-Item -ItemType Directory -Force $Work, "$Work\rollback" | Out-Null
 $Bucket = "yobi-analytics-lambda-artifacts-$Account"; $CandidateKey = 'f37-api/api-f37-candidate.zip'; $RollbackKey = 'rollback-f37-api/api.zip'
 function Get-Sha([string]$Path) { [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Path))) }
 $Api = aws apigatewayv2 get-apis --query "Items[?Name=='$ApiName'].ApiId | [0]" --output text
@@ -115,9 +126,9 @@ $CandidateSha = (Get-Content "$Work\build\summary.json" -Raw | ConvertFrom-Json)
 ```
 
 The builder refuses a base other than `$LiveSha`, any changed line of a live file and any other changed entry; it reports that the certificate bundles are
-identical to live. Built locally on 2026-11-29 from the saved 2026-11-26 live package, with the earlier-calendar-years date rule: candidate
-`WlnxCvmMDh5k7Y5Wc4h+GBAnkzGFo8By0berfxRxkiE=` (it replaces the 2026-11-28 build, which had the earlier-date rule: never upload that one). A rebuild
-differs if any On this day code changes afterwards. Rebuilt 2026-11-30 from the same inputs: same hash. Never package the repository's `src` directly: it also changes existing `/videos/recent` responses.
+identical to live. Built locally on 2026-12-01 from the saved 2026-11-26 live package, with the offset-less timestamp fix (review finding F4): candidate
+`3obHNcm1UYkcPO8ji36ndPUT5Ab3sasWqGi6csI99EE=`. It replaces every earlier build (`WlnxCvmM...` of 2026-11-29 and the 2026-11-28 one): never upload those. A
+rebuild differs if any On this day code changes afterwards, so build from the merged head. Never package the repository's `src` directly: it also changes existing `/videos/recent` responses.
 
 ## 3. Upload and update the code (the route does not exist yet)
 
@@ -192,8 +203,10 @@ Throttles not above before). Anything else fails the gate.
 ## Rollback
 
 First remove the route (F37 is then unreachable and the path answers 404 again). **Never set this function's concurrency to 0: that stops the whole API.**
+If step 5a ran, its route setting is removed first; a failure there is reported and does not stop the route removal.
 
 ```powershell
+try { aws apigatewayv2 delete-route-settings --api-id $Api --stage-name '$default' --route-key $Route } catch { "no route setting removed: $_" }
 $RouteId = aws apigatewayv2 get-routes --api-id $Api --query "Items[?RouteKey=='$Route'].RouteId | [0]" --output text
 aws apigatewayv2 delete-route --api-id $Api --route-id $RouteId
 ```
@@ -206,9 +219,13 @@ aws lambda wait function-updated --function-name $Fn
 (aws lambda get-function-configuration --function-name $Fn --query CodeSha256 --output text) -eq $LiveSha   # True
 ```
 
-`Save-State rolled-back` and compare with `before`. Environment, role and settings are never changed, so there is nothing else to restore. The two uploaded
-objects remain. If the artifacts bucket upload is unavailable, the downloaded zip is too large for a direct upload: keep the S3 copy until the release is
-accepted. Deploy and rollback have never been rehearsed.
+`Save-State rolled-back` and compare with `before`: `stages.json` and `routes.json` must be identical (if `stages.json` still shows the route setting,
+report it). Environment and role are never changed, so there is nothing else to restore. The two uploaded objects remain. If the artifacts bucket upload is
+unavailable, the downloaded zip is too large for a direct upload: keep the S3 copy until the release is accepted.
+
+Rehearsed on 2026-11-30 against a fake `aws` and fake web requests (nothing was sent): the commands of steps 0 to 7 and the rollback ran in order, only the
+API function, the two artifact objects, the one route and its stage setting were changed, and the final code hash equalled the live one. The AWS CLI accepted
+the arguments of the changing commands against a closed local port. **Real AWS behaviour has never been exercised.**
 
 ## After a successful release
 
@@ -226,14 +243,12 @@ a change to the Test build so that it may read it: a separate approval.
 
 ## Re-read on 2026-11-29
 
-Step 0's conditions all held again, the live hash included (see [the release plan](f37-release-plan.md)). IAM was not readable.
+Step 0's conditions all held again, the live hash included (see [the release plan](f37-release-plan.md)). IAM permissions were not verified.
 
 ## Verified read-only on 2026-11-27 (repeat before deploying)
 
-Step 0's conditions all held: live package `$LiveSha`, role, handler, no VPC, no layers, 35 routes without `on-this-day` or `$default`, CORS as above,
-`$default` auto-deploy at 10 / 20, invoke permission `.../*/*`, no authorizers or custom domains, reserved concurrency 50. Backup prerequisites: artifacts
-bucket versioned, `f37-api/` and `rollback-f37-api/` empty, no published version yet, the saved live zip still has the live hash. Logging: no access log on the
-stage, no log subscription, Lambda log format `Text`. Not verified: the deploying identity's write permissions (no IAM read was made).
+Step 0's conditions all held, the live package `$LiveSha` included, and so did the backup prerequisites. Detailed readings are kept outside this public
+repository. Not verified: the deploying identity's write permissions.
 
 ## Limits that remain
 

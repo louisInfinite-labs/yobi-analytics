@@ -1,7 +1,7 @@
 # F37 historical start-time backfill plan (proposal; never run)
 
 Nothing here has been run against AWS or YouTube. Running any step that touches Production needs separate approval. Validated only against simulated AWS
-(`tests/f37_validation/test_backfill_on_moto.py`, `test_backfill_safety_on_moto.py`) and in-memory fakes
+(`tests/f37_validation/test_backfill_on_moto.py`, `test_backfill_safety_on_moto.py`, `test_backfill_reconciliation_on_moto.py`) and in-memory fakes
 (`tests/scripts/backfill/test_backfill_video_actual_start.py`).
 
 ## What it fills, and what it never does
@@ -16,20 +16,25 @@ On this day dates a livestream only by its real start (`actualStartAt`). The bac
 | Deleted or private video, no start, no longer a completed livestream, impossible start | Recorded in the checkpoint with its reason; stays undated and is counted in the view's note. `--retry-unavailable` asks again |
 | Premiere, upload, Short | Not eligible: dated by `publishedAt` |
 | Duplicate rows | Planned, requested and written once |
-| Existing start | Never overwritten: the update is conditional on there being none |
+| Existing start | Never overwritten: the update is conditional on there being none (the only exception: the same run's same write arriving twice) |
+| Stored start without a UTC offset | Left as it is, not eligible, shown as undated; counted as `completedWithUnusableStart` |
+| Proof of who wrote | The same update stores `actualStartBackfillRun`, the run's id; the ledger records it before the write |
 
 ## Gates before the first write
 
 1. **The start-preserving writer functions are live** (release plan stage B: B0 to B3). Older packages erase stored starts. `--execute` refuses without
-   `--writers-deployed`; the flag is your confirmation, the script cannot check it. Once starts exist, never return the collector or history worker to the
-   packages that are live today.
-2. **Permissions** of the identity that runs it (not verified, and the command-line user cannot read IAM): on `YobiVideoMaster` `Scan`, `Query` (and its
-   `creatorId-index`), `UpdateItem`; read and write of the tracking manifest objects in the history bucket; read of the YouTube key parameter. Add nothing
+   `--writers-deployed`; the flag is your confirmation, the script cannot check it. The packages must be built from code that keeps
+   `actualStartBackfillRun`, or the rollback cannot prove which values are the backfill's. Once starts exist, never return the collector or history worker to the
+   packages that are live today. The history worker must also be **storing starts** (its [writer switch](f37-writer-switch.md) on):
+   otherwise its batched write can replace a start the backfill writes between the worker's read and its write.
+2. **Permissions** of the identity that runs it (not verified): on `YobiVideoMaster` `Scan`, `Query` (and its
+   `creatorId-index`), `UpdateItem`, and `GetItem` for the rollback; read and write of the tracking manifest objects in the history bucket; read of the YouTube
+   key parameter. Add nothing
    without approval.
 3. **YouTube quota** for the day: one unit per request of up to 50 videos. The script does not read the collector's quota ledger, so bound each run with
    `--max-batches` and check the day's remaining quota first.
-4. **Recovery points:** point-in-time recovery was ON for `YobiVideoMaster` (35 days) and versioning ON for the history bucket when read on 2026-11-29.
-   Re-check, and note the start time of the first write.
+4. **Recovery points:** confirm that point-in-time recovery of `YobiVideoMaster` and versioning of the history bucket are on, and note the start time of
+   the first write.
 
 ## Load on shared capacity
 
@@ -43,11 +48,11 @@ On this day dates a livestream only by its real start (`actualStartAt`). The bac
 
 ## Procedure
 
-Run from the repository root in PowerShell 7, with the checkpoint, ledger and report in a durable folder outside the repository. Start with one
+Run from the repository root in PowerShell 7, with the checkpoint, ledger and report in a durable folder outside the repository (set `F37_WORK` to it first). Start with one
 organization (`--organization vspo`) or one creator; a scoped run reads through the index instead of scanning the table.
 
 ```powershell
-$Run = "$HOME\Documents\oshiyobi-f37-backfill"; New-Item -ItemType Directory -Force $Run | Out-Null
+$Run = "$env:F37_WORK\backfill"; New-Item -ItemType Directory -Force $Run | Out-Null
 $Files = @('--checkpoint', "$Run\checkpoint.json", '--ledger', "$Run\ledger.jsonl", '--report-file', "$Run\report.json")
 ```
 
@@ -64,18 +69,46 @@ eligible and does not lose the others. Five consecutive batches that cannot be w
 
 ## Rollback
 
+Look first, from the ledger only, then against the stored data (`--reconcile` reads Video Master and the manifest and writes nothing):
+
 ```powershell
 python scripts\backfill\rollback_video_actual_start.py --ledger "$Run\ledger.jsonl"
 ```
 
-That is a dry run. Add `--execute --yes` (with `YOBI_HISTORY_BUCKET` set) to remove the values.
+```powershell
+$env:YOBI_HISTORY_BUCKET = '<history bucket>'; python scripts\backfill\rollback_video_actual_start.py --ledger "$Run\ledger.jsonl" --reconcile --report-file "$Run\reconcile.json"
+```
 
-- Removes a value only while it still equals what the ledger says was written; a newer value and every start the tool did not write stay.
-- Clears the same values from the tracking manifest. Ranking results change at the next daily reducer run.
-- Entries with an intent but no recorded outcome (the process stopped mid-batch) are listed and left; check them, then use `--include-unconfirmed`.
-- A deployed writer may observe a removed start again. If the field must stay absent, roll the writers back first, only to their `b0` packages.
+Then add `--execute --yes` instead of `--reconcile`. Run it while no backfill is running and outside the daily pipeline.
+
+The rollback does **not** rely on the outcome the ledger recorded. It reads each video and removes a value only when the stored run id is one of this ledger's
+(review finding F2: a write whose answer was lost is recorded `failed`, a resent one could be `rejected`; both are found and removed).
+
+| Stored now | Rollback does |
+|---|---|
+| the value with this ledger's run id | removes start and id, conditional on both; clears the manifest copy |
+| the value with another run's id | leaves it (`otherRun`): run that ledger |
+| the value with no id, or a manifest copy only, for a write never confirmed | leaves it, lists it, ends `NEEDS REVIEW` (exit 1) |
+| no value, another value, no item | nothing to remove; clears the manifest copy of a confirmed write |
+| a value stored again after this ledger rolled it back (no id) | leaves it (`reobserved`) |
+
+- **Unproven values** are typically the same time stored first by the history worker or lifecycle. Check each against YouTube. `--remove-unproven` removes
+  them: only after that check.
+- `PARTIAL` (exit 1): a read, removal or manifest patch failed. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
+  stopped run is finished and a repeated one changes nothing.
+- A history worker that read an item before its removal can store the value and id again. Run the rollback once more after the daily pipeline; it removes them.
+- A line cut off by a stopped process is ignored and repaired; any other damaged line stops the tool before it reads or writes data.
+- Ranking results change at the next daily reducer run. A switched-on writer may observe a removed start again: switch the writers off first if the field must
+  stay absent.
+- Keep every ledger until the backfill is accepted. Without it the tool's values can still be recognised by their run id, but no tool here removes them.
 - Last resort: point-in-time recovery of `YobiVideoMaster` into a new table, and the versioned manifest objects.
-- Keep the ledger until the backfill is accepted: without it the tool's writes cannot be told from the writers'.
+
+## Review notes (2026-11-30)
+
+- A scoped run (`--organization`, `--creator`) reads whole items through `creatorId-index` **without pacing**; only the whole-table scan is paced. No
+  request path in `src/` uses that index.
+- A dry run without `--ranking-dir` reads Production.
+- Rollback was exercised only on simulated AWS.
 
 ## Not verified
 

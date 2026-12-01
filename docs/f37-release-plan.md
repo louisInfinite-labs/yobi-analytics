@@ -1,7 +1,57 @@
-# F37 release plan (proposal; nothing here is deployed; last updated 2026-11-30)
+# F37 release plan (proposal; nothing here is deployed; last updated 2026-12-01)
 
-Each stage needs separate approval. The rule above all others: existing Production features must not regress.
-Durable copies of the live packages, candidates and evidence, kept outside the repository: `Documents\oshiyobi-f37-preflight-2026-11-26\` (`MANIFEST_SHA256.txt`).
+Each stage needs separate approval. The rule above all others: existing Production features must not regress. **F37 is not ready for Production**: the
+security and real-data checks below are open. Review results: [f37-security-review.md](f37-security-review.md). The 2026-12-01 fixes are on PR #176 after
+`292ad69`; nothing deployed includes them.
+Durable copies of the live packages, candidates and evidence are kept outside the repository, with a hash manifest.
+
+## State on 2026-12-01
+
+| Item | State |
+|---|---|
+| `develop` | `3526165` (PR #179 merged; tree `854cfbe`). A build of it matched Production byte for byte, 21 of 21 files (2026-11-30) |
+| F37 on GitHub | PR #176, **Draft, not merged, no independent review recorded**. CI results are on the pull request |
+| 2026-12-01 fixes | committed after `292ad69`: writer switch, backfill rollback proof (F2), offset-less timestamps (F4), tests, documents |
+| Production website | Hosting `da73b2a92d814483` (read 2026-11-30). F37 absent |
+| Test site | Hosting `ba349e0d76aa88a1`, F37 switched on, **synthetic data**; built before the 2026-12-01 fixes |
+| Production API and functions | nothing of F37 deployed |
+| IAM role policies | **not verified** |
+
+## Safe sequence from here
+
+Local results of 2026-12-01 are in [the readiness report](f37-readiness-report.md). They use simulated AWS and synthetic data: **they do not verify IAM, the
+real API or real data, and do not support a Production deployment.**
+
+Nothing here is authorized by this document. Do one step at a time; a failed pass condition stops the sequence.
+
+| # | Step | Who / approval | Pass | Stop or undo |
+|---|---|---|---|---|
+| 1 | Commit and push the 2026-12-01 fixes to PR #176; CI | Git approval (given 2026-12-01) | CI green on the new head, with the four new test files in its list | fix on the branch, CI again |
+| 2 | Independent review of that head ([writer switch](f37-writer-switch.md), rollback, public route) | a reviewer who did not write it | findings resolved. The review must name the commit it covers | fix on the branch, CI again |
+| 3 | Merge PR #176 | owner | merged tree equals the CI-tested tree | revert on `develop`. Merging deploys nothing. From here **do not run `terraform apply` or package `src` for a deployment** without reading step 9 |
+| 4 | IAM verification (P1), including the writers', toggle and backfill operator permissions | account administrator | every row `allowed`; any broad grant accepted by the owner | stop; add no permission without approval |
+| 5 | Stage A: API code only, gate A | Production API approval | [checklist](f37-stage-a-checklist.md) steps 0 to 4 | checklist "Rollback" |
+| 6 | Add the route and its limit (public at once), gates B and C | Production API approval for the route | checklist steps 5 to 7 | checklist "Rollback" |
+| 7 | Production API validation, automated | approval to read the real API | "Automated check" below: no problems | delete the route |
+| 8 | Real-data acceptance, uploads (R1 to R7) | owner | every row passes | delete the route |
+| 9 | Writer functions rebuilt from the merged head and deployed **with the switch off** | Production function approval, after step 4 | Stage B gates; no `actualStartAt` appears | that function's previous package |
+| 10 | Switch on: history worker, watch one daily pipeline; then lifecycle | Production function approval | gates; no throttles, no "kept changing" warnings | switch off: lifecycle first, then history worker |
+| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first) |
+| 12 | Real-data acceptance, livestreams (R1 to R9) | owner | every row passes | as step 10 or 11 |
+| 13 | Production website with `VITE_ON_THIS_DAY_ENABLED=true` | Production Hosting approval; parity re-check first | site checks pass | Hosting rollback, or rebuild without the variable |
+
+### Automated check (steps 7, 8 and 12)
+
+`real_data_check.py` (a local tool kept outside the repository). It sends paced `GET` requests (two per
+second) to the new route and `/videos/recent` only, stops at the first throttle or server error, and refuses a non-local address without
+`--allow-remote`. It checks fields and dates, that years are earlier than the current one, that uploads and Shorts match `/videos/recent` for the same
+date (R3), time and size (R5), and that a bad date is refused; it lists sample videos for R2 and R8, which stay manual. A creator with thousands of
+uploads takes a few hundred requests. Verified only against the local synthetic server and planted errors. Choose dates the creator really has uploads on.
+Set `F37_TOOLS` and `F37_WORK` to folders outside the repository first.
+
+```powershell
+python "$env:F37_TOOLS\real_data_check.py" --base <API base URL> --creator aizawa_ema --creator <another creator> --creator <a creator without history> --date <M-D> --date <another M-D> --out "$env:F37_WORK\real-report.json" --allow-remote
+```
 
 ## Live baseline (read 2026-11-26)
 
@@ -16,27 +66,27 @@ Durable copies of the live packages, candidates and evidence, kept outside the r
 
 - No live package contains first-party code that is absent from git history. All six carry `certifi 2026.10.23` (same `cacert.pem`); third-party files are
   identical except Windows launcher scripts under `bin/` in collector and history-worker. Every candidate keeps the live package's third-party files byte for byte.
-- Existing HTTP API: 35 routes, no authorizers, CORS `*`, stage throttle rate 10 / burst 20, one Lambda integration.
-- Concurrency: account 1000, unreserved 949; reserved: api 50, livestream-lifecycle 1. No function has published versions or aliases.
-- `YobiVideoMaster`: on-demand, capped at 100 write / 200 read units, deletion protection, point-in-time recovery 35 days. History bucket: versioned.
+- Existing HTTP API: 35 routes and one Lambda integration; CORS, throttle and reserved concurrency as in the Terraform files.
+- No function had published versions or aliases.
 
 ## Live configuration re-read (2026-11-29, read-only)
 
-- All six function hashes in the table above are unchanged, as is `emergency-stop`; the API package builder's pinned base is still the live package.
-- 35 routes, equal to `terraform/api_gateway.tf` without On this day; every route has authorization `NONE` (writes are protected in the Lambda code);
-  no authorizer, custom domain, access log or per-route setting; CORS origins `*`, methods GET / POST / PUT / DELETE; stage `$default`, auto-deploy,
-  throttle rate 10 / burst 20; one `AWS_PROXY` integration, 30 s timeout. The invoke permission covers `/*/*`.
-- API function: Python 3.12, 1024 MB, 60 s, reserved concurrency 50, role `yobi-analytics-lambda-role`. It has no history-bucket variable and uses the
-  code's default bucket. Artifacts bucket versioned; `f37-api/` and `rollback-f37-api/` empty. No published version.
-- `YobiTopicCatalog` has neither deletion protection nor point-in-time recovery (F37 only reads it).
-- **Not readable:** IAM. The command-line user has no IAM access, so the role's policies are unconfirmed. Whether the documented stage throttle is one
-  pool for all routes or a limit per route is not confirmed by AWS's documentation either; the function's concurrency is shared by every route.
+Re-read on 2026-11-30, read only: the API settings F37 depends on were unchanged. Function code hashes and settings, tables and buckets were **not**
+re-read on 2026-11-30.
+
+- All six function hashes in the table above were unchanged on 2026-11-29, as was `emergency-stop`; the API package builder's pinned base was still the
+  live package.
+- The routes, CORS, stage and API function settings were as the [Stage A checklist](f37-stage-a-checklist.md) expects. The API function has no
+  history-bucket variable and uses the code's default bucket. The F37 artifact prefixes were empty.
+- **IAM permissions are not verified.** Whether the documented stage throttle is one pool for all routes or a limit per route is not confirmed by AWS's
+  documentation either; the function's concurrency is shared by every route.
+- Detailed readings are kept outside this public repository.
 
 ## Production release order (nothing is authorized; each step needs its own approval)
 
 | Step | Action | Needs | Passes when | Undo |
 |---|---|---|---|---|
-| P0 | Git: both pull requests, CI, review ([git plan](f37-git-release-plan.md)) | Git approval | CI green on the merged head | revert on `develop` |
+| P0 | Git: review and merge PR #176 ([git plan](f37-git-release-plan.md)) | review, then Git approval | CI green on the merged head | revert on `develop` |
 | P1 | IAM verification, read only | an account administrator | every row below is `allowed` | nothing changes |
 | P2 | Stage A: API code, then the route, with its rate limit ([checklist](f37-stage-a-checklist.md), steps 0 to 7 and 5a) | Production API approval | gates A, B and C | checklist "Rollback" |
 | P3 | Real-data acceptance, part 1 (uploads) | approval to read the real API | R1 to R7 below | delete the route |
@@ -47,20 +97,19 @@ Durable copies of the live packages, candidates and evidence, kept outside the r
 
 The API goes first: a frontend with the switch on against today's API shows an error. P2 and P4 do not depend on each other; P5 depends on P4.
 
-Compatibility checked locally on 2026-11-29: on identical simulated AWS, the saved live API code and the candidate gave identical answers to 80 requests
-across the 35 existing routes; on data shaped as today's writers produce it, the candidate lists uploads and reports livestreams as undated. Packages checked
-locally on 2026-11-30: rebuilding the API candidate from the saved live package gives `WlnxCvmM...` again, and the five writer candidates still carry the
-current code (the two merged files change the live file by exactly F37's change).
+Compatibility checked locally on 2026-11-29: on identical simulated AWS, the saved live API code and the candidate of that day gave identical answers to 80
+requests across the 35 existing routes (not repeated for the 2026-12-01 candidate, which differs only inside the new On this day function). On 2026-12-01 the
+new API candidate answered 1,051 On this day requests per data set exactly as the branch code does, with no server error and only read calls.
 
 ## P1: IAM verification
 
-The command-line user cannot read IAM, so no permission is confirmed. All six functions use `yobi-analytics-lambda-role`.
+No permission is confirmed: an account administrator must check. All six functions use `yobi-analytics-lambda-role`.
 
 | Used by | Action | Resource | Declared in `terraform/manual-iam` | Evidence from live behaviour |
 |---|---|---|---|---|
 | API (Stage A) | `s3:GetObject` | history bucket, `video-ranking/*` | yes (`policy-lambda-history-access.json`) | `/videos/recent` reads the same objects |
 | API (Stage A) | `dynamodb:Query` | `YobiTopicCatalog` | yes (`policy-lambda-topic-catalog-access.json`) | `/topics` reads it |
-| history worker (B2) | `dynamodb:GetItem`, `dynamodb:PutItem` | `YobiVideoMaster` | yes | the new conditional `PutItem` has never run live |
+| history worker (B2, only once switched on) | `dynamodb:GetItem`, `dynamodb:PutItem` | `YobiVideoMaster` | yes | the new conditional `PutItem` has never run live |
 | lifecycle (B3) | `dynamodb:UpdateItem` | `YobiVideoMaster` | not found | the live function already updates items |
 | existing writers | `dynamodb:BatchWriteItem` | `YobiVideoMaster` | not found | existing behaviour |
 
@@ -141,16 +190,17 @@ app can write client records.
 ## Frontend release (P7) and parity
 
 Build from a `develop` that contains both merged pull requests, with `VITE_ON_THIS_DAY_ENABLED=true`, and follow the existing Production Hosting recipe,
-keeping the previous release's assets. **Not verified:** that `develop` contains everything the live site serves today. First compare a `develop` build
-without the switch against live Production; any unexplained difference stops the release.
+keeping the previous release's assets. Parity was verified on 2026-11-30 for `develop` `3526165` (21 of 21 built files identical to Production) and for
+the F37 head without the switch (same apart from asset names). **Check it again at release time:** compare a build without the switch against live
+Production; any unexplained difference stops the release.
 
-## Before any stage: offline test isolation (fixed 2026-11-26; part of the F37 branch)
+## Before any stage: offline test isolation (fixed 2026-11-26; part of the F37 branch, not yet on `develop`)
 
 Local tests could reach real services. `scripts/testing/offline_guard.py` (Python tests, their child processes and the browser fixture server) and
 `frontend/dashboard/e2e/helpers/offline.mjs` (browser, dev server, test runner, unit tests) now refuse everything outside the machine; self tests:
 `tests/test_offline_guard.py`, `e2e/guard/offline.spec.ts`, `src/test/offlineGuard.test.ts`. A simulated outside world lies under the guard in test
 sessions (`outside_simulation.py`, `offlineSimulation.cjs`), so testing the guard switched off sends nothing
-([incident record](incidents/2026-11-26-test-guard-git-push.md)). Until these files are merged, a checkout without them
+([incident record](incidents/2026-11-26-test-guard-git-push.md)). Until PR #176 is merged, a checkout without them
 (including `develop`) is **not** offline: do not run its smoke or backend suites without an outbound block. Native code, programs not started through
 `subprocess`, and a local port someone forwards outward are not covered.
 
@@ -185,35 +235,39 @@ uploads, Shorts and Premieres are dated (by `publishedAt`).
 
 ## Stage B: writers (accepted in principle, NOT authorized)
 
-Candidates are the live packages with only the listed files replaced. `video_ranking.py` (reducer) and `youtube_client.py` (history worker) are three-way merges onto
-older live files; the history worker's `dynamodb_store.py` takes the branch file because the live one only lacks a function `develop` added later.
+Writers are deployed with the [writer switch](f37-writer-switch.md) off and switched on separately (step 10). Candidates are the live packages with only the
+listed files replaced; `video_ranking.py` (reducer), `youtube_client.py` and `dynamodb_store.py` (history worker) are applied onto older live files.
 
-| Order | Function | Candidate | Files replaced | Behaviour | Rollback target |
+| Order | Function | Candidate | Files replaced | Behaviour as deployed (switch absent) | Rollback target |
 |---|---|---|---|---|---|
-| B0-1 | collector | `collector-b0` | video_master, tracking_manifest | none; stored starts survive discovery | live package **only until B2** |
-| B0-2 | history-worker | `history-worker-b0` | video_master, tracking_manifest | none; stored starts survive the daily run | live package **only until B2** |
+| B0-1 | collector | `collector-b0` | video_master, tracking_manifest | as today; stored starts survive discovery | live package **only while no start exists** |
+| B0-2 | history-worker | `history-worker-b0` | video_master, tracking_manifest | as today; stored starts survive the daily run | live package **only while no start exists** |
 | B1 | ranking-reducer | `ranking-reducer-full` | video_master, tracking_manifest, ranking_reducer, video_ranking, video_ranking_result | ranking rows include a start when one exists | live package (safe: reads only) |
-| B2 | history-worker | `history-worker-full` | + history_worker, history_worker_handler, youtube_client, dynamodb_store | **starts begin to be stored** | **history-worker-b0, never the live package** |
-| B3 | livestream-lifecycle | `livestream-lifecycle-full` | video_master, tracking_manifest, dynamodb_store, livestream_lifecycle | completion also stores the start | live package (safe: targeted updates only) |
+| B2 | history-worker | `history-worker-full` | + history_worker, history_worker_handler, youtube_client, dynamodb_store | as today until switched on | `history-worker-b0` |
+| B3 | livestream-lifecycle | `livestream-lifecycle-full` | video_master, tracking_manifest, dynamodb_store, livestream_lifecycle | as today until switched on | live package (safe: targeted updates only) |
 
-Not deployed: api, notification-dispatcher, emergency-stop, schedules, environment variables, backfill. No new YouTube or Holodex request. Normal observations add
-`actualStartAt` to existing records gradually (most within the 15-day rotation).
+Not deployed: api, notification-dispatcher, emergency-stop, schedules, backfill. No new YouTube or Holodex request. The only environment change is the switch.
+Once it is on, normal observations add `actualStartAt` to existing records gradually (most within the 15-day rotation).
 
-Preconditions: `dynamodb:PutItem` on `YobiVideoMaster` confirmed for `yobi-analytics-lambda-role`; each live hash re-read and equal to the table above (otherwise
-rebuild the candidate); a version published for each function before its update; the zips uploaded to the artifacts bucket under a new rollback prefix.
+Preconditions: `dynamodb:PutItem` on `YobiVideoMaster` confirmed for `yobi-analytics-lambda-role` before switching on; each live hash re-read and equal to the
+table above (otherwise rebuild the candidate); a version published for each function before its update; the zips uploaded to the artifacts bucket under a new
+rollback prefix.
 
 Windows: history-worker and ranking-reducer outside 17:30-18:30 JST; collector between discovery windows; lifecycle any time, then watch two 5-minute cycles.
 One function per window.
 
-Candidate CodeSha256 (check the file before upload and the function after update):
+CodeSha256 of the local builds of 2026-12-01 (the 2026-12-01 source on the saved 2026-11-26 live packages). **Rebuild from the merged head before any
+upload** and compare; earlier hashes (`9QHW...`, `tFBT...`, `/asu...`, `FyjC...`, `i2WX...`) are packages without the switch: never upload them.
 
 | Candidate | CodeSha256 |
 |---|---|
-| collector-b0 | `9QHW/Mav/lry2DPExEooaulbXMuSVZU77JGftuleeWQ=` |
-| history-worker-b0 | `tFBTod1n0MHxgpvmlexK4+ledBykdwMCNy1lBQFf6Yg=` |
-| ranking-reducer-full | `/asuDyv+fdGO5sp522VF0kiZc+38miKZrUXl4pnzB5o=` |
-| history-worker-full | `FyjCQ/UvNOLjOZbUAX/lbTtbApXy+AHVxyRG/BPEZak=` |
-| livestream-lifecycle-full | `i2WX8ZchVsUQG0YJR5K+iR3JgeW1NYm2sJKXiUzjkD8=` |
+| collector-b0 | `DYrsZhM7l6wHx/VQxtydrjhROCNCVg6vgIxWpB1WIwg=` |
+| history-worker-b0 | `TF2i2m1VI4NK+jwyOcW34/nbncgEzthvVRQdCXsXWxs=` |
+| ranking-reducer-full | `/WVLUQrBoysSgd7b48TKr7/kVRrAY5r+6zpW0AfeF+A=` |
+| history-worker-full | `mXpBZxalPIqFY8dbk45ljnmHgVYBt3m/1FFBUeUe/jM=` |
+| livestream-lifecycle-full | `ocZIMKyThJ7dxQ0wEVDKnyd9WDkitFUnGfXvgy0f/Ic=` |
+
+The Stage B builder script is kept outside the repository.
 
 Gate after each step (stop and roll back that function on any failure):
 
@@ -238,9 +292,10 @@ Gate after each step (stop and roll back that function on any failure):
 
 ### Keeping collected starts
 
-- After B2, **never** return history-worker or collector to the current live packages: measured offline on the live code, the history worker erased 58/58 stored
+- Once any start exists (writers switched on, or a backfill), **never** return history-worker or collector to the current live packages: measured offline on the live code, the history worker erased 58/58 stored
   starts from Video Master and the manifest. A collector discovery erases the starts in every manifest shard it patches (58/58 when every shard received a new
-  video; 5/58 in a run of the real entry point that added 4 videos). Their B0 packages erased 0.
+  video; 5/58 in a run of the real entry point that added 4 videos). Their B0 packages erased 0 (repeated on 2026-12-01 with the new builds, which also
+  keep the backfill's run id).
 - The reducer and the lifecycle never rewrite stored records, so their live packages remain safe rollback targets (measured: 0 erased).
 - Do not run a manifest-writing maintenance script (topic, title or classification backfills) from a checkout older than this branch once starts exist.
 - Any later patch release must start from the then-current live package.
@@ -257,6 +312,6 @@ Gate after each step (stop and roll back that function on any failure):
 
 ## Stage C: Test site
 
-All acceptance testing, F37 included, uses the permanent Test site https://oshiyobi-prod-test.web.app (project `oshiyobi`, deployed from
-`Documents\oshiyobi-prod-test`). It serves synthetic data. Real data there needs the Stage A route and a change to the Test build so that it may read it:
+All acceptance testing, F37 included, uses the permanent Test site https://oshiyobi-prod-test.web.app (project `oshiyobi`, deployed only
+from the separate Test checkout). It serves synthetic data. Real data there needs the Stage A route and a change to the Test build so that it may read it:
 a separate approval. Production Hosting is never touched by a Test deployment.
