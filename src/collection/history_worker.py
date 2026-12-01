@@ -179,8 +179,11 @@ def collect_history_shard(
         requested_count = len(fresh_rows)
         # F37: HistoryRow carries no start, but the fresh run saved every newly observed start on this shard's manifest entry before it wrote
         # the rows (_persist_observed_starts_to_manifest), so a retry recovers it from there with no second YouTube call.
+        # A copy carrying a backfill run id is not an observation: writing it back would store the backfill's value without its proof of ownership.
         actual_start_by_video = (
-            {entry.video_id: entry.actual_start_at for entry in active_entries if entry.actual_start_at} if record_starts else {}
+            {entry.video_id: entry.actual_start_at for entry in active_entries if entry.actual_start_at and entry.actual_start_backfill_run is None}
+            if record_starts
+            else {}
         )
     else:
         due_ids = set(
@@ -560,11 +563,14 @@ def _build_scheduler_baselines(
         # stream starts once, so a stored value is kept as it is -- re-fetching the same time never changes the record, and no write exists
         # for this field alone.
         actual_start_at = existing.actual_start_at
+        backfill_run = existing.actual_start_backfill_run
         if actual_start_at is None and resolved_content_type == "live":
-            actual_start_at = (actual_start_by_video or {}).get(row.video_id)
+            # An observed start is this worker's own value: it never carries a backfill run id.
+            actual_start_at, backfill_run = (actual_start_by_video or {}).get(row.video_id), None
         update = replace(
             existing,
             actual_start_at=actual_start_at,
+            actual_start_backfill_run=backfill_run,
             activity_state=result.activity_state,
             last_checked_at=row.observed_at,
             last_view_count=row.view_count,
@@ -711,7 +717,7 @@ def _persist_observed_starts_to_manifest(
     def _apply(entries: list[ManifestEntry]) -> list[ManifestEntry]:
         """Fill only the missing starts, against whatever the shard holds right now."""
         return [
-            replace(entry, actual_start_at=new_starts[entry.video_id])
+            replace(entry, actual_start_at=new_starts[entry.video_id], actual_start_backfill_run=None)
             if entry.video_id in new_starts and entry.actual_start_at is None
             else entry
             for entry in entries
@@ -779,6 +785,7 @@ def _patch_manifest_activity_states(
                 content_type=updates_by_video[entry.video_id].content_type,
                 live_status=updates_by_video[entry.video_id].live_status,
                 actual_start_at=updates_by_video[entry.video_id].actual_start_at,
+                actual_start_backfill_run=updates_by_video[entry.video_id].actual_start_backfill_run,
             )
             if entry.video_id in updates_by_video
             else entry

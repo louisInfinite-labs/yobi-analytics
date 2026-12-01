@@ -223,7 +223,9 @@ def test_the_ledger_records_intent_before_each_write_and_the_outcome_after(world
     assert all(seen_at_write) and len(seen_at_write) == len(IDS)
     states = Ledger.latest(tmp_path / "ledger.jsonl")
     assert states == {(video_id, START): "written" for video_id in IDS}
-    Ledger(tmp_path / "ledger.jsonl").append([{"videoId": IDS[0], "actualStartAt": START, "state": "rejected"}])
+    later = Ledger(tmp_path / "ledger.jsonl")
+    later.start_run("later-run", BUCKET, dynamodb_store.VIDEO_MASTER_TABLE)
+    later.append([{"videoId": IDS[0], "actualStartAt": START, "state": state, "runId": "later-run"} for state in ("intent", "rejected")])
     assert Ledger.latest(tmp_path / "ledger.jsonl")[(IDS[0], START)] == "written"
 
 

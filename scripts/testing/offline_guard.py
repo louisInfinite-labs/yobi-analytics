@@ -32,7 +32,8 @@ _NOWHERE = os.path.join(tempfile.gettempdir(), "offline-guard-no-such-directory"
 
 # Inherited settings that could name a real account, resource, secret or route to one.
 FORBIDDEN_PREFIXES = ("AWS_", "YOBI_", "HOLODEX", "YOUTUBE", "VAPID", "F37_", "GOOGLE_", "GCLOUD", "FIREBASE")
-KEPT_TEST_INPUTS = frozenset({"F37_OLD_SRC_ROOT", "YOBI_MILESTONES_MARKDOWN"})  # local file paths a test asks for by name
+# Local file paths a test asks for by name, and the switch that makes the compatibility test fail instead of skip without one.
+KEPT_TEST_INPUTS = frozenset({"F37_OLD_SRC_ROOT", "F37_REQUIRE_OLD_SRC", "YOBI_MILESTONES_MARKDOWN"})
 SAFE_VALUES = {
     "AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_DEFAULT_REGION": "ap-northeast-1", "AWS_EC2_METADATA_DISABLED": "true",
     "AWS_CONFIG_FILE": os.path.join(_NOWHERE, "config"), "AWS_SHARED_CREDENTIALS_FILE": os.path.join(_NOWHERE, "credentials"),

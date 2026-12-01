@@ -26,7 +26,8 @@ scan is paced (--max-read-units-per-second, default 50).
 
 Rollback: every write is first recorded in the ledger file (--ledger), with this run's id, and then marked written / rejected /
 failed. The rollback does not trust that mark: a write whose answer was lost is recorded "failed" although it landed.
-scripts/backfill/rollback_video_actual_start.py removes exactly the values stored with a run id recorded in the ledger.
+scripts/backfill/rollback_video_actual_start.py removes exactly the values stored with a run id recorded in the ledger. The ledger starts with a record
+naming each run and the history bucket and table it writes to; an existing file that is not a ledger of the same data is refused.
 
 Videos YouTube does not return (deleted/private), returns without a usable start, or no longer reports as a completed livestream
 are NEVER given a guessed date: they are recorded in the checkpoint's `settled` map and reported, and are not requested again
@@ -75,6 +76,7 @@ from collection.youtube_client import (  # noqa: E402
 )
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video  # noqa: E402
 from tracking.tracking_manifest import ManifestEntry, patch_shard  # noqa: E402
+from tracking.video_master import ACTUAL_START_BACKFILL_RUN_ATTR  # noqa: E402
 
 # videos.list costs 1 quota unit per request however many ids (<= MAX_IDS_PER_REQUEST) it carries.
 VIDEOS_LIST_QUOTA_UNITS = 1
@@ -114,6 +116,7 @@ class CatalogRow:
     actual_start_at: str | None = None
     year: str | None = None
     creator_id: str | None = None
+    backfill_run: str | None = None
 
 
 @dataclass
@@ -123,6 +126,7 @@ class Checkpoint:
     settled: dict[str, str] = field(default_factory=dict)
     manifest_pending: dict[str, str] = field(default_factory=dict)
     path: Path | None = None
+    manifest_pending_runs: dict[str, str] = field(default_factory=dict)  # videoId -> the run that wrote its pending start
 
     @classmethod
     def load(cls, path: Path | None) -> "Checkpoint":
@@ -130,14 +134,16 @@ class Checkpoint:
         if path is None or not path.exists():
             return cls(path=path)
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return cls(settled=dict(raw.get("settled", {})), manifest_pending=dict(raw.get("manifestPending", {})), path=path)
+        return cls(settled=dict(raw.get("settled", {})), manifest_pending=dict(raw.get("manifestPending", {})), path=path,
+                   manifest_pending_runs=dict(raw.get("manifestPendingRuns", {})))
 
     def save(self) -> None:
         """Atomically persist the checkpoint (no-op without a path)."""
         if self.path is None:
             return
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps({"settled": self.settled, "manifestPending": self.manifest_pending}, sort_keys=True), encoding="utf-8")
+        state = {"settled": self.settled, "manifestPending": self.manifest_pending, "manifestPendingRuns": self.manifest_pending_runs}
+        tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.path)
 
 
@@ -161,20 +167,46 @@ class Pacer:
             self._sleep(start - now)
 
 
+LEDGER_TYPE = "f37-actual-start"
+LEDGER_SCHEMA = 1
+BACKFILL_STATES = ("intent", "written", "rejected", "failed")
+ROLLBACK_STATES = ("removing", "rolledBack", "keptByOperator")
+_RUN_RECORD_FIELDS = ("runId", "historyBucket", "videoMasterTable")
+
+
+class LedgerError(ValueError):
+    """The file is not a usable backfill ledger."""
+
+
 @dataclass(frozen=True)
 class LedgerEntry:
-    """What a ledger knows about one (videoId, value): its newest state, every backfill run that tried to write it, and whether it was ever confirmed
-    as this tool's own (recorded "written", or the rollback began removing it)."""
+    """What a ledger knows about one (videoId, value).
+
+    `run_ids`: every backfill run that tried to write it. `never_written`: each of those runs recorded that its conditional write was refused, so none
+    of them stored it. `kept`: an operator reviewed the unmarked copies of it and recorded that they stay."""
 
     video_id: str
     actual_start_at: str
     state: str
     run_ids: frozenset[str] = frozenset()
-    confirmed: bool = False
+    never_written: bool = False
+    kept: bool = False
+
+
+@dataclass(frozen=True)
+class LoadedLedger:
+    """A validated ledger: its entries, the (history bucket, Video Master table) its runs wrote to, and whether its last line is unfinished."""
+
+    entries: dict[tuple[str, str], LedgerEntry]
+    targets: frozenset[tuple[str, str]]
+    unfinished_line: bool = False
 
 
 class Ledger:
-    """Append-only record of what this tool tried to write (JSON lines), so exactly its own values can be removed again."""
+    """Append-only record of what this tool tried to write (JSON lines), so exactly its own values can be removed again.
+
+    The first line, and the start of every later run, is a run record naming the run and the data it writes to. Each write is announced by an "intent"
+    before it is made and followed by its outcome; the rollback appends its own progress."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -189,6 +221,20 @@ class Ledger:
             handle.write(lines)
             handle.flush()
             os.fsync(handle.fileno())
+
+    def start_run(self, run_id: str, history_bucket: str, video_master_table: str) -> None:
+        """Record a new run before it writes anything. Raises LedgerError for an existing file that is not a ledger of the same data."""
+        if self.path.exists() and self.path.stat().st_size:
+            self.check_appendable(self.path, history_bucket, video_master_table)
+        self.append([{"record": "run", "ledger": LEDGER_TYPE, "schema": LEDGER_SCHEMA, "runId": run_id, "historyBucket": history_bucket,
+                      "videoMasterTable": video_master_table}])
+
+    @staticmethod
+    def check_appendable(path: Path, history_bucket: str, video_master_table: str) -> None:
+        """Raise LedgerError unless `path` is a ledger whose runs all wrote to this bucket and table."""
+        loaded = Ledger.load(path, require_entries=False)
+        if loaded.targets != {(history_bucket, video_master_table)}:
+            raise LedgerError("the ledger belongs to another history bucket or Video Master table: use a new ledger file")
 
     def _drop_torn_line(self) -> None:
         """Repair a last line a stopped process left unfinished, so the next record is not glued to it.
@@ -211,30 +257,84 @@ class Ledger:
             os.fsync(handle.fileno())
 
     @staticmethod
-    def entries(path: Path) -> dict[tuple[str, str], LedgerEntry]:
-        """(videoId, actualStartAt) -> its LedgerEntry. States: "intent", "written", "rejected" and "failed" from the backfill, "removing" and
-        "rolledBack" from the rollback. Raises ValueError for a damaged ledger; an unfinished last line (see _drop_torn_line) is ignored."""
-        lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+    def load(path: Path, *, require_entries: bool = True) -> LoadedLedger:
+        """Read and validate a ledger; raises LedgerError for anything that is not one.
+
+        Checked: the first line is a run record; every record has its required fields and a known state; an actual start has a UTC offset; a backfill
+        record names a run announced above it, and an outcome follows its own intent; a rollback record refers to a write recorded above it; every run
+        wrote to the same data. A last line without its newline that is not a complete record is reported (`unfinished_line`), never read."""
+        if not path.is_file():
+            raise LedgerError("no such ledger file")
+        try:
+            lines = path.read_bytes().decode("utf-8").split("\n")
+        except UnicodeDecodeError:
+            raise LedgerError("not a text file, so not a ledger") from None
+        runs: dict[str, tuple[str, str]] = {}
         found: dict[tuple[str, str], LedgerEntry] = {}
+        outcomes: dict[tuple[str, str], dict[str, str]] = {}
+        unfinished = False
         for number, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
             record = _ledger_record(line)
             if record is None:
-                if number == len(lines):  # no newline after it: a stopped process, not damage
+                if number == len(lines) and runs:  # no newline after it: a stopped process, not damage
                     print(f"ledger: ignoring the unfinished last line {number}", file=sys.stderr)
+                    unfinished = True
                     continue
-                raise ValueError(f"ledger line {number} is not a ledger record")
+                raise LedgerError(f"line {number} is not a ledger record" + ("" if runs else " (a checkpoint or report file is not a ledger)"))
+            if "record" in record:
+                if record["ledger"] != LEDGER_TYPE or record["schema"] != LEDGER_SCHEMA:
+                    raise LedgerError(f"line {number}: unknown ledger type or version")
+                target = (record["historyBucket"], record["videoMasterTable"])
+                if runs.setdefault(record["runId"], target) != target:
+                    raise LedgerError(f"line {number}: run {record['runId']} is announced twice with different data")
+                continue
+            if not runs:
+                raise LedgerError("the file does not start with a run record, so it is not a backfill ledger")
             key = (record["videoId"], record["actualStartAt"])
             state, run_id = record["state"], record.get("runId")
+            if not key[0] or normalize_actual_start(key[1]) is None:
+                raise LedgerError(f"line {number}: no video id, or a start time without a UTC offset")
             previous = found.get(key)
-            run_ids = (previous.run_ids if previous else frozenset()) | ({run_id} if run_id else set())
-            confirmed = state in ("written", "removing") or bool(previous and previous.confirmed)
-            # A later run's "rejected" or "failed" must not hide that this exact value was written (or that its removal had begun).
-            if previous and previous.state in ("written", "removing") and state in ("intent", "rejected", "failed"):
-                state = previous.state
-            found[key] = LedgerEntry(key[0], key[1], state, frozenset(run_ids), confirmed)
-        return found
+            if state in BACKFILL_STATES:
+                if run_id not in runs:
+                    raise LedgerError(f"line {number}: a write without a run that is announced above it")
+                if state != "intent" and run_id not in outcomes.get(key, {}):
+                    raise LedgerError(f"line {number}: an outcome without the intent of the same run")
+                outcomes.setdefault(key, {})[run_id] = state
+            elif state in ROLLBACK_STATES:
+                if previous is None:
+                    raise LedgerError(f"line {number}: a rollback record for a write this ledger never announced")
+            else:
+                raise LedgerError(f"line {number}: unknown state {state!r}")
+            run_ids = previous.run_ids if previous else frozenset()
+            kept = previous.kept if previous else False
+            if state == "keptByOperator":
+                kept, state = True, previous.state
+            elif state in BACKFILL_STATES:
+                run_ids = run_ids | {run_id}
+                kept = False if state == "intent" else kept  # a new attempt: an earlier review no longer covers it
+                # A later run's "rejected" or "failed" must not hide that this exact value was written (or that its removal had begun).
+                if previous and previous.state in ("written", "removing") and state in ("intent", "rejected", "failed"):
+                    state = previous.state
+            found[key] = LedgerEntry(key[0], key[1], state, run_ids, False, kept)
+        if not runs:
+            raise LedgerError("the file is empty: not a ledger")
+        if require_entries and not found:
+            raise LedgerError("the ledger records no write, so there is nothing it can prove")
+        targets = frozenset(runs.values())
+        if len(targets) > 1:
+            raise LedgerError("the ledger mixes runs against different data")
+        return LoadedLedger(
+            {key: replace(entry, never_written=set(outcomes[key].values()) == {"rejected"}) for key, entry in found.items()}, targets, unfinished
+        )
+
+    @staticmethod
+    def entries(path: Path) -> dict[tuple[str, str], LedgerEntry]:
+        """(videoId, actualStartAt) -> its LedgerEntry (see load). States: "intent", "written", "rejected" and "failed" from the backfill, "removing"
+        and "rolledBack" from the rollback."""
+        return Ledger.load(path).entries
 
     @staticmethod
     def latest(path: Path) -> dict[tuple[str, str], str]:
@@ -242,10 +342,13 @@ class Ledger:
         return {key: entry.state for key, entry in Ledger.entries(path).items()}
 
 
-def _ledger_record(line: str) -> dict[str, str] | None:
-    """The record on one ledger line, or None when the line is not a complete record."""
+def _ledger_record(line: str) -> dict[str, Any] | None:
+    """The record on one ledger line (a run record or a write record), or None when the line is not a complete record."""
     try:
         record = json.loads(line)
+        if "record" in record:
+            complete = record["record"] == "run" and all(isinstance(record[name], str) and record[name] for name in ("ledger", *_RUN_RECORD_FIELDS))
+            return record if complete and isinstance(record["schema"], int) else None
         values = [record["videoId"], record["actualStartAt"], record["state"], record.get("runId", "")]
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -258,7 +361,7 @@ def scan_catalog_items(pacer: Pacer, *, page_items: int = SCAN_PAGE_ITEMS, table
         from stores import dynamodb_store
 
         table = dynamodb_store._resource().Table(dynamodb_store.VIDEO_MASTER_TABLE)  # noqa: SLF001 - this repository's own resource cache
-    names = ("videoId", "creatorId", "contentType", "liveStatus", "actualStartAt")
+    names = ("videoId", "creatorId", "contentType", "liveStatus", "actualStartAt", ACTUAL_START_BACKFILL_RUN_ATTR)
     kwargs: dict[str, Any] = {
         "ProjectionExpression": ", ".join(f"#{name}" for name in names),
         "ExpressionAttributeNames": {f"#{name}": name for name in names},
@@ -282,9 +385,10 @@ def plausible_start(normalized: str, now: datetime) -> bool:
 
 
 def rows_from_master_items(items: Iterable[dict[str, Any]]) -> list[CatalogRow]:
-    """CatalogRows from a Video Master scan (videoId/contentType/liveStatus/actualStartAt)."""
+    """CatalogRows from a Video Master scan (videoId/contentType/liveStatus/actualStartAt and its backfill run id)."""
     return [
-        CatalogRow(item["videoId"], item.get("contentType"), item.get("liveStatus"), item.get("actualStartAt"), None, item.get("creatorId"))
+        CatalogRow(item["videoId"], item.get("contentType"), item.get("liveStatus"), item.get("actualStartAt"), None, item.get("creatorId"),
+                   item.get(ACTUAL_START_BACKFILL_RUN_ATTR))
         for item in items
         if isinstance(item.get("videoId"), str)
     ]
@@ -366,13 +470,14 @@ def _skip_bucket(reason: str) -> str:
     return "unparseable"
 
 
-def _mirror_to_manifest(manifest_store: Any, shard: int, starts: dict[str, str], patch: Callable[..., Any]) -> None:
-    """Set actual_start_at on this shard's manifest entries that have none yet (never overwriting one)."""
+def _mirror_to_manifest(manifest_store: Any, shard: int, starts: dict[str, tuple[str, str | None]], patch: Callable[..., Any]) -> None:
+    """Set the start, with the run id that proves who wrote it (None when no backfill did), on this shard's entries that have none yet (never
+    overwriting one). `starts`: videoId -> (start, run id)."""
 
     def _apply(entries: list[ManifestEntry]) -> list[ManifestEntry]:
         """The shard's entries with the given starts filled in where missing."""
         return [
-            replace(entry, actual_start_at=starts[entry.video_id])
+            replace(entry, actual_start_at=starts[entry.video_id][0], actual_start_backfill_run=starts[entry.video_id][1])
             if entry.video_id in starts and entry.actual_start_at is None
             else entry
             for entry in entries
@@ -387,10 +492,10 @@ def _reconcile_manifest(manifest_store: Any, rows: list[CatalogRow], patch: Call
     read = getattr(manifest_store, "read_shard_for_patch", None)
     if read is None:
         return
-    by_shard: dict[int, dict[str, str]] = {}
+    by_shard: dict[int, dict[str, tuple[str, str | None]]] = {}
     for row in rows:
         if row.content_type == "live" and row.actual_start_at:
-            by_shard.setdefault(shard_for_video(row.video_id), {})[row.video_id] = row.actual_start_at
+            by_shard.setdefault(shard_for_video(row.video_id), {})[row.video_id] = (row.actual_start_at, row.backfill_run)
     for shard, stored in sorted(by_shard.items()):
         entries, _ = read(shard)
         missing = {entry.video_id: stored[entry.video_id] for entry in entries if entry.video_id in stored and entry.actual_start_at is None}
@@ -402,13 +507,14 @@ def _reconcile_manifest(manifest_store: Any, rows: list[CatalogRow], patch: Call
 
 def _flush_pending(manifest_store: Any, checkpoint: Checkpoint, patch: Callable[..., Any], summary: dict[str, Any]) -> None:
     """Mirror every checkpointed-but-unmirrored start to its manifest shard, clearing each shard's entries once patched."""
-    by_shard: dict[int, dict[str, str]] = {}
+    by_shard: dict[int, dict[str, tuple[str, str | None]]] = {}
     for video_id, start in checkpoint.manifest_pending.items():
-        by_shard.setdefault(shard_for_video(video_id), {})[video_id] = start
+        by_shard.setdefault(shard_for_video(video_id), {})[video_id] = (start, checkpoint.manifest_pending_runs.get(video_id))
     for shard, starts in sorted(by_shard.items()):
         _mirror_to_manifest(manifest_store, shard, starts, patch)
         for video_id in starts:
             checkpoint.manifest_pending.pop(video_id, None)
+            checkpoint.manifest_pending_runs.pop(video_id, None)
         checkpoint.save()
         summary["manifestShardsPatched"] += 1
 
@@ -465,6 +571,8 @@ def run_backfill(
         summary["probeRecoverable"] = 0
     else:
         summary["runId"] = run_id
+        if ledger is not None:  # before any write: a file that is not this data's ledger stops the run here
+            ledger.start_run(run_id, *_ledger_target(manifest_store))
         _flush_pending(manifest_store, checkpoint, patch, summary)
         _reconcile_manifest(manifest_store, rows, patch, summary)
     moment = now or datetime.now(timezone.utc)
@@ -554,6 +662,7 @@ def run_backfill(
                 if outcome == "written":
                     summary["startsWritten"] += 1
                     checkpoint.manifest_pending[video_id] = to_write[video_id]
+                    checkpoint.manifest_pending_runs[video_id] = run_id
                 else:
                     summary["masterRejected" if outcome == "rejected" else "writeFailed"] += 1
             checkpoint.save()
@@ -572,6 +681,14 @@ def run_backfill(
         _flush_pending(manifest_store, checkpoint, patch, summary)
     summary["status"] = _final_status(summary)
     return summary
+
+
+def _ledger_target(manifest_store: Any) -> tuple[str, str]:
+    """(history bucket, Video Master table) this run writes to, as the ledger records it."""
+    from stores.dynamodb_store import VIDEO_MASTER_TABLE
+
+    bucket = getattr(manifest_store, "bucket_name", None) or os.environ.get("YOBI_HISTORY_BUCKET") or "unconfigured"
+    return bucket, VIDEO_MASTER_TABLE
 
 
 def _final_status(summary: dict[str, Any]) -> str:
@@ -636,6 +753,15 @@ def main(argv: list[str] | None = None) -> int:
         print("Refusing to write without --writers-deployed: older writer functions erase stored starts (nothing was written).")
         return 2
 
+    if args.execute and Path(args.ledger).exists() and Path(args.ledger).stat().st_size:
+        from stores.dynamodb_store import VIDEO_MASTER_TABLE
+
+        try:
+            Ledger.check_appendable(Path(args.ledger), bucket_name, VIDEO_MASTER_TABLE)
+        except (OSError, LedgerError) as exc:
+            print(f"--ledger cannot be used ({exc}); nothing was written.")
+            return 2
+
     creator_ids: set[str] | None = None
     if args.organization or args.creator:
         from tracking.creator_master import load_creators
@@ -655,7 +781,7 @@ def main(argv: list[str] | None = None) -> int:
         if creator_ids is not None:
             # A scoped run reads only those creators' items through the creatorId index (bounded), never the whole table.
             rows = [
-                CatalogRow(v.video_id, v.content_type, v.live_status, v.actual_start_at, None, v.creator_id)
+                CatalogRow(v.video_id, v.content_type, v.live_status, v.actual_start_at, None, v.creator_id, v.actual_start_backfill_run)
                 for creator_id in sorted(creator_ids)
                 for v in dynamodb_store.get_videos_by_creator(creator_id)
             ]

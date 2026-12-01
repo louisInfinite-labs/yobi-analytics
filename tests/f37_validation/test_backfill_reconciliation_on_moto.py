@@ -87,8 +87,9 @@ def _everything(world):
 
 
 def _records(tmp_path, ledger: str = "ledger.jsonl") -> list[dict]:
-    """The ledger's records."""
-    return [json.loads(line) for line in (tmp_path / ledger).read_text(encoding="utf-8").splitlines()]
+    """The ledger's write records (run records left out)."""
+    records = [json.loads(line) for line in (tmp_path / ledger).read_text(encoding="utf-8").splitlines()]
+    return [record for record in records if "record" not in record]
 
 
 def _lose_answers(ids):
@@ -185,7 +186,7 @@ def test_a_backfill_killed_between_its_writes_and_its_records_is_rolled_back(wor
         def append(self, records):
             """Keep intent records; die on anything later."""
             records = list(records)
-            if records and records[0]["state"] != "intent":
+            if records and records[0].get("state", "intent") != "intent":  # the run record and intents get through
                 raise _Killed()
             super().append(records)
 
@@ -220,7 +221,8 @@ def test_a_ledger_cut_off_in_its_last_line_is_still_usable(world, tmp_path, comp
     before = _everything(world)
     _backfill(world, tmp_path)
     path = tmp_path / "ledger.jsonl"
-    tail = json.dumps({"videoId": "zz", "actualStartAt": START, "state": "intent", "runId": "r"})
+    run_id = next(iter(rollback.planned_entries(path)[0].run_ids))
+    tail = json.dumps({"videoId": "zz", "actualStartAt": START, "state": "intent", "runId": run_id})
     with path.open("a", encoding="utf-8") as handle:
         handle.write(tail if complete_line else tail[:25])
 
@@ -343,9 +345,7 @@ def test_a_value_that_changes_between_the_read_and_the_removal_is_not_removed(wo
     (START, "other", "mine", False),                          # the same time, stored meanwhile by another run
     (START, None, "mine", False),                             # the same time, stored meanwhile by another writer
     ("2024-03-14T17:00:00+00:00", "mine", "mine", False),     # this run's id on a different time
-    (START, None, None, True),                                # --remove-unproven: still unmarked
-    (START, "other", None, False),                            # --remove-unproven: marked by a run meanwhile
-    ("2024-03-14T17:00:00+00:00", None, None, False),
+    ("2024-03-14T17:00:00+00:00", "other", "mine", False),
 ])
 def test_a_removal_needs_both_the_value_and_the_run_to_be_as_read(world, value, run, asked_run, removed):
     """The whole condition of the conditional update, case by case: neither the time nor the run id alone is enough."""
@@ -359,12 +359,19 @@ def test_a_removal_needs_both_the_value_and_the_run_to_be_as_read(world, value, 
     assert after == ({k: v for k, v in before.items() if k not in ("actualStartAt", "actualStartBackfillRun")} if removed else before)
 
 
-@pytest.mark.parametrize("remove_unproven", [False, True])
-def test_a_start_another_run_stores_between_the_read_and_the_removal_survives(world, tmp_path, remove_unproven):
+@pytest.mark.parametrize("run", [None, ""])
+def test_there_is_no_way_to_remove_a_value_without_a_run_id(world, run):
+    """The removal itself refuses, whatever the caller thinks it knows."""
+    dynamodb_store.upsert_videos([replace(dynamodb_store.get_video(IDS[0]), actual_start_at=START)])
+    before = _items()[IDS[0]]
+    with pytest.raises(ValueError):
+        rollback.remove_actual_start(IDS[0], START, run)
+    assert _items()[IDS[0]] == before
+
+
+def test_a_start_another_run_stores_between_the_read_and_the_removal_survives(world, tmp_path):
     """Same time, different run, in the window: the removal is refused, reported, and the next run sees whose it is."""
     _backfill(world, tmp_path)
-    if remove_unproven:
-        dynamodb_store.upsert_videos([replace(dynamodb_store.get_video(IDS[2]), actual_start_backfill_run=None)])
 
     def read(video_id):
         """Fail, or change the item, for one video."""
@@ -373,11 +380,14 @@ def test_a_start_another_run_stores_between_the_read_and_the_removal_survives(wo
             dynamodb_store.upsert_videos([replace(dynamodb_store.get_video(video_id), actual_start_backfill_run="another-run")])
         return stored
 
-    result = _rollback(world, tmp_path, read=read, remove_unproven=remove_unproven)
+    result = _rollback(world, tmp_path, read=read)
     assert result["status"].startswith("PARTIAL") and result["failed"] == 1
     assert _items()[IDS[2]]["actualStartBackfillRun"] == "another-run" and _manifest(world)[IDS[2]] == START
-    again = _rollback(world, tmp_path, remove_unproven=remove_unproven)
-    assert (again["status"], again["otherRun"]) == ("COMPLETE", 1) and _items()[IDS[2]]["actualStartAt"] == START
+    again = _rollback(world, tmp_path)
+    # The manifest copy still carries this ledger's run id, so it is this ledger's to clear; the other run's Video Master value stays.
+    assert again["status"] == "COMPLETE" and _items()[IDS[2]]["actualStartBackfillRun"] == "another-run"
+    assert _manifest(world)[IDS[2]] is None
+    assert _rollback(world, tmp_path)["status"] == "COMPLETE" and _items()[IDS[2]]["actualStartAt"] == START
 
 
 # --- repeated rollback and duplicate processing ----------------------------------------------------------------------------------------------
@@ -399,15 +409,15 @@ def test_running_the_rollback_again_changes_nothing(world, tmp_path):
 
 
 def test_a_start_observed_again_after_the_rollback_is_never_removed(world, tmp_path):
-    """The daily worker stores the same value again (no run id): a repeated rollback leaves it, even when asked to remove unproven values."""
+    """The daily worker stores the same value again (no run id): repeated rollbacks leave it and report it until an operator accepts it."""
     _backfill(world, tmp_path)
     _rollback(world, tmp_path)
     video = dynamodb_store.get_video(IDS[1])
     dynamodb_store.upsert_videos([replace(video, actual_start_at=START)])
 
-    for flag in (False, True):
-        result = _rollback(world, tmp_path, remove_unproven=flag)
-        assert (result["status"], result["reobserved"], result["removed"], result["removedUnproven"]) == ("COMPLETE", 1, 0, 0)
+    for _ in range(2):
+        result = _rollback(world, tmp_path)
+        assert (result["status"], result["reobserved"], result["removed"], result["unproven"]) == (rollback.STATUS_NEEDS_REVIEW, 1, 0, 1)
     assert _items()[IDS[1]]["actualStartAt"] == START
 
 
@@ -447,8 +457,8 @@ def test_two_backfill_runs_over_the_same_plan_write_each_video_once_and_undo_onl
 # --- data integrity against other writers --------------------------------------------------------------------------------------------------
 
 
-def test_the_same_value_stored_by_another_writer_is_reported_not_removed(world, tmp_path):
-    """The backfill was rejected because the lifecycle got there first with the same time: the value is not the backfill's to remove."""
+def test_the_same_value_stored_by_another_writer_is_left_and_not_mistaken_for_the_backfills(world, tmp_path):
+    """The backfill was refused because the lifecycle got there first with the same time: the refusal proves the value is not the backfill's."""
 
     def beaten(video_id, start, run_id):
         """Another writer stores the same start just before the backfill's write."""
@@ -461,13 +471,8 @@ def test_the_same_value_stored_by_another_writer_is_reported_not_removed(world, 
 
     result = _rollback(world, tmp_path)
 
-    assert result["status"].startswith("NEEDS REVIEW") and result["removed"] == len(IDS) - 1
-    assert result["unprovenVideos"] == [{"videoId": IDS[0], "actualStartAt": START, "ledgerState": "rejected", "storedIn": "videoMaster"}]
-    assert _items()[IDS[0]]["actualStartAt"] == START and _manifest(world)[IDS[0]] in (None, START)
-
-    forced = _rollback(world, tmp_path, remove_unproven=True)
-    assert (forced["status"], forced["removedUnproven"]) == ("COMPLETE", 1)
-    assert "actualStartAt" not in _items()[IDS[0]] and _manifest(world)[IDS[0]] is None
+    assert (result["status"], result["removed"], result["independent"], result["unproven"]) == ("COMPLETE", len(IDS) - 1, 1, 0)
+    assert _items()[IDS[0]]["actualStartAt"] == START and "actualStartBackfillRun" not in _items()[IDS[0]]
 
 
 def test_a_manifest_only_value_of_an_unconfirmed_write_is_left_for_review(world, tmp_path):
@@ -482,12 +487,10 @@ def test_a_manifest_only_value_of_an_unconfirmed_write_is_left_for_review(world,
         return dynamodb_store.set_video_actual_start(video_id, start, run_id)
 
     _backfill(world, tmp_path, write_start=worker_saved_it)
-    result = _rollback(world, tmp_path)
-    assert result["status"].startswith("NEEDS REVIEW") and result["unprovenVideos"][0]["storedIn"] == "manifestOnly"
-    assert _manifest(world)[IDS[0]] == START
-
-    assert _rollback(world, tmp_path, remove_unproven=True)["status"] == "COMPLETE"
-    assert _manifest(world)[IDS[0]] is None
+    for _ in range(2):
+        result = _rollback(world, tmp_path)
+        assert result["status"].startswith("NEEDS REVIEW") and result["unprovenVideos"][0]["storedIn"] == "manifestOnly"
+        assert _manifest(world)[IDS[0]] == START
 
 
 def test_the_daily_worker_keeps_the_run_id_so_the_rollback_still_works(world, tmp_path, monkeypatch):
@@ -540,17 +543,19 @@ def test_dry_run_and_reconcile_write_nothing(world, tmp_path, capsys):
 def test_unproven_values_make_the_command_exit_1(world, tmp_path, capsys):
     """An operator or a script cannot mistake a rollback with something left for a clean one."""
 
-    def beaten(video_id, start, run_id):
-        """Another writer stores the same start just before the backfill's write."""
+    def lost_beside_another_writer(video_id, start, run_id):
+        """The write fails without an answer while another writer stores the same start."""
         dynamodb_store.set_video_live_status(video_id, "completed", start)
-        return dynamodb_store.set_video_actual_start(video_id, start, run_id)
+        raise ReadTimeoutError(endpoint_url="http://dynamodb.invalid")
 
-    _backfill(world, tmp_path, write_start=beaten, max_batches=1)
+    _backfill(world, tmp_path, write_start=lost_beside_another_writer, max_batches=1)
     path = str(tmp_path / "ledger.jsonl")
     args = ["--ledger", path, "--max-writes-per-second", "1000", "--max-reads-per-second", "1000"]
+    before = _items()
     assert rollback.main([*args, "--reconcile"]) == 1
     assert rollback.main([*args, "--execute", "--yes"]) == 1
-    assert "NEEDS REVIEW" in capsys.readouterr().out
+    assert rollback.main([*args, "--verify"]) == 1
+    assert "NEEDS REVIEW" in capsys.readouterr().out and _items() == before
 
 
 def test_a_value_restored_after_the_rollback_is_caught_by_verify(world, tmp_path, capsys):
@@ -594,7 +599,7 @@ def test_a_manifest_copy_restored_after_the_rollback_is_caught_and_cleared(world
 
 def test_a_manifest_copy_of_a_write_that_never_landed_is_not_cleared_by_a_later_run(world, tmp_path):
     """A write that never happened is settled by the first rollback. A start a writer saves to the manifest afterwards (before its own Video Master
-    write, which is what a retry recovers from) was never this tool's, so later runs leave it."""
+    write, which is what a retry recovers from) was never this tool's, so later runs leave it and say so."""
 
     def throttled(video_id, start, run_id):
         """Refuse before anything is written."""
@@ -607,16 +612,27 @@ def test_a_manifest_copy_of_a_write_that_never_landed_is_not_cleared_by_a_later_
                 lambda entries: [replace(e, actual_start_at=START) if e.video_id == attempted else e for e in entries])
     args = ["--ledger", str(tmp_path / "ledger.jsonl"), "--max-writes-per-second", "1000", "--max-reads-per-second", "1000"]
 
-    assert rollback.main([*args, "--verify"]) == 0
-    assert rollback.main([*args, "--execute", "--yes"]) == 0
+    assert rollback.main([*args, "--verify"]) == 1
+    assert rollback.main([*args, "--execute", "--yes"]) == 1
     assert _manifest(world)[attempted] == START
 
 
-@pytest.mark.parametrize("argv", [["--execute", "--yes", "--reconcile"], ["--verify", "--reconcile"], ["--execute", "--yes", "--verify"], ["--max-reads-per-second", "0"]])
+@pytest.mark.parametrize("argv", [
+    ["--execute", "--yes", "--reconcile"], ["--verify", "--reconcile"], ["--execute", "--yes", "--verify"], ["--max-reads-per-second", "0"],
+    ["--accept-kept", "f.json"], ["--accept-kept", "f.json", "--yes", "--verify"], ["--accept-kept", "f.json", "--yes", "--execute"],
+])
 def test_contradictory_or_unsafe_options_are_refused(world, tmp_path, argv):
     """Exit 2, nothing read or written."""
     (tmp_path / "l.jsonl").write_text("", encoding="utf-8")
     assert rollback.main(["--ledger", str(tmp_path / "l.jsonl"), *argv]) == 2
+
+
+@pytest.mark.parametrize("option", ["--remove-unproven", "--include-unconfirmed"])
+def test_no_option_removes_unattributed_values(world, tmp_path, option):
+    """The options that once did are gone: the command refuses to start."""
+    with pytest.raises(SystemExit) as refused:
+        rollback.main(["--ledger", str(tmp_path / "l.jsonl"), "--execute", "--yes", option])
+    assert refused.value.code == 2
 
 
 def test_reconcile_needs_an_explicit_bucket(world, tmp_path, monkeypatch):
@@ -626,13 +642,15 @@ def test_reconcile_needs_an_explicit_bucket(world, tmp_path, monkeypatch):
     assert rollback.main(["--ledger", str(tmp_path / "l.jsonl"), "--reconcile"]) == 2
 
 
-def test_a_ledger_without_run_ids_removes_nothing_by_itself(world, tmp_path):
-    """Without a run id nothing can be proven, so everything is listed instead of removed."""
+def test_a_ledger_without_run_ids_is_refused(world, tmp_path):
+    """Without a run id nothing can be proven, so such a file is not accepted as evidence at all."""
     for video_id in IDS[:3]:
         dynamodb_store.upsert_videos([replace(dynamodb_store.get_video(video_id), actual_start_at=START)])
     Ledger(tmp_path / "ledger.jsonl").append({"videoId": v, "actualStartAt": START, "state": "written"} for v in IDS[:3])
-    result = _rollback(world, tmp_path)
-    assert (result["removed"], result["unproven"]) == (0, 3) and all(_items()[v]["actualStartAt"] == START for v in IDS[:3])
+    before = _everything(world)
+    for mode in (["--execute", "--yes"], ["--verify"], ["--reconcile"], []):
+        assert rollback.main(["--ledger", str(tmp_path / "ledger.jsonl"), *mode]) == 2
+    assert _everything(world) == before
 
 
 def test_the_backfill_counts_stored_starts_it_cannot_use_and_leaves_them(world, tmp_path):

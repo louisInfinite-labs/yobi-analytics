@@ -293,16 +293,18 @@ def scan_video_classification_items() -> list[dict[str, Any]]:
 
 
 def scan_video_actual_start_items() -> list[dict[str, Any]]:
-    """Scan Video Master for each item's videoId/creatorId/contentType/liveStatus/actualStartAt only (the F37 backfill's planning scan, not a request path)."""
+    """Scan Video Master for each item's videoId/creatorId/contentType/liveStatus/actualStartAt (and its backfill run id) only: the F37 backfill's
+    planning scan, not a request path."""
     table = _resource().Table(VIDEO_MASTER_TABLE)
     scan_kwargs = {
-        "ProjectionExpression": "#videoId, #creatorId, #contentType, #liveStatus, #actualStartAt",
+        "ProjectionExpression": "#videoId, #creatorId, #contentType, #liveStatus, #actualStartAt, #run",
         "ExpressionAttributeNames": {
             "#videoId": "videoId",
             "#creatorId": "creatorId",
             "#contentType": "contentType",
             "#liveStatus": "liveStatus",
             "#actualStartAt": "actualStartAt",
+            "#run": ACTUAL_START_BACKFILL_RUN_ATTR,
         },
     }
     items: list[dict[str, Any]] = []

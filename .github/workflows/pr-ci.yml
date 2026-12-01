@@ -46,7 +46,7 @@ jobs:
     needs: detect-scope
     if: needs.detect-scope.outputs.backend == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,14 +70,6 @@ jobs:
         run: >
           python -c "import pathlib, sys, sysconfig; sys.path.insert(0, 'scripts/deploy'); import package_lambda;
           print('certifi', package_lambda.check_certifi_security(pathlib.Path(sysconfig.get_paths()['purelib'])))"
-      # tests/f37_validation/test_rolling_deploy_old_code.py runs the code from BEFORE F37 against new-format data. Without this export it is skipped.
-      # The commit is pinned: after F37 is merged, the pull request's base no longer is "old code".
-      - name: Export the pre-F37 source for the rolling-deploy compatibility test
-        run: |
-          git fetch --quiet --no-tags --depth=1 origin 3526165b50c39052d34926cfdf82f7976cd042c6
-          mkdir -p "$RUNNER_TEMP/pre-f37"
-          git archive 3526165b50c39052d34926cfdf82f7976cd042c6 src | tar -x -C "$RUNNER_TEMP/pre-f37"
-          echo "F37_OLD_SRC_ROOT=$RUNNER_TEMP/pre-f37" >> "$GITHUB_ENV"
       - name: Run the focused Home endpoint and pipeline tests (explicit files only, not the full suite)
         run: >
           python -m pytest -q -p no:cacheprovider
@@ -211,6 +203,9 @@ jobs:
           tests/f37_validation/test_ambiguous_timestamps.py
           tests/f37_validation/test_actual_start_race.py
           tests/f37_validation/test_backfill_reconciliation_on_moto.py
+          tests/f37_validation/test_rollback_ownership_on_moto.py
+          tests/f37_validation/test_rollback_evidence_on_moto.py
+          tests/test_rolling_deploy_gate.py
           tests/f37_validation/test_writer_package_switch_off.py
           tests/f37_validation/test_actual_start_recovery.py
           tests/f37_validation/test_pipeline_end_to_end.py
@@ -219,8 +214,13 @@ jobs:
           tests/f37_validation/test_on_this_day_params_and_scale.py
           tests/f37_validation/test_harness_isolation.py
           tests/f37_validation/test_network_guard_behaviour.py
-          tests/f37_validation/test_rolling_deploy_old_code.py
           tests/test_offline_guard.py
+
+      # The code from BEFORE F37 must read what this code writes. The gate exports that code and fails unless the compatibility tests really ran:
+      # a failing or missing command, a wrong export, a skip or too few tests all fail this step.
+      - name: Rolling-deploy compatibility with the pre-F37 code (must run)
+        shell: bash
+        run: python scripts/testing/rolling_deploy_gate.py "$RUNNER_TEMP/pre-f37"
 
   frontend-focused-tests:
     needs: detect-scope

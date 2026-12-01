@@ -20,7 +20,10 @@ from tracking.tracking_manifest import S3TrackingManifestStore, deserialize_mani
 from tracking.video_master import Video
 
 OLD_ROOT = os.environ.get("F37_OLD_SRC_ROOT")
-pytestmark = pytest.mark.skipif(not OLD_ROOT or not (Path(OLD_ROOT or ".") / "src").is_dir(), reason="F37_OLD_SRC_ROOT (an exported develop tree) is not set")
+_AVAILABLE = bool(OLD_ROOT) and (Path(OLD_ROOT or ".") / "src").is_dir()
+if os.environ.get("F37_REQUIRE_OLD_SRC") == "1" and not _AVAILABLE:  # CI (scripts/testing/rolling_deploy_gate.py): never skip silently
+    raise RuntimeError("F37_REQUIRE_OLD_SRC is set but F37_OLD_SRC_ROOT holds no exported source")
+pytestmark = pytest.mark.skipif(not _AVAILABLE, reason="F37_OLD_SRC_ROOT (an exported develop tree) is not set")
 
 START = "2025-03-15T01:00:00+00:00"
 

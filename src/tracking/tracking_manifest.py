@@ -100,6 +100,9 @@ class ManifestEntry:
     # F37: mirrors Video.actual_start_at (a started livestream's real start). Same optional/nullable precedent: a manifest object written
     # before this field existed reads None, meaning "not known yet", never a guess from published_at.
     actual_start_at: str | None = None
+    # F37: mirrors Video.actual_start_backfill_run, the proof that this copy came from that backfill run's own write. None for every other copy (an
+    # observation a writer saved, or one mirrored by code that predates this field): the rollback never removes such a copy.
+    actual_start_backfill_run: str | None = None
 
 
 class TrackingManifestStore(Protocol):
@@ -159,6 +162,7 @@ def serialize_manifest(entries: list[ManifestEntry]) -> bytes:
             "contentType": pa.array([entry.content_type for entry in entries], type=pa.string()),
             "liveStatus": pa.array([entry.live_status for entry in entries], type=pa.string()),
             "actualStartAt": pa.array([entry.actual_start_at for entry in entries], type=pa.string()),
+            "actualStartBackfillRun": pa.array([entry.actual_start_backfill_run for entry in entries], type=pa.string()),
         }
     )
     output = io.BytesIO()
@@ -204,6 +208,7 @@ def deserialize_manifest(payload: bytes) -> list[ManifestEntry]:
                 content_type=entry.get("contentType"),
                 live_status=entry.get("liveStatus"),
                 actual_start_at=entry.get("actualStartAt"),
+                actual_start_backfill_run=entry.get("actualStartBackfillRun"),
             )
             for entry in raw_entries
         ]
@@ -425,6 +430,7 @@ def publish_tracking_manifest(videos, store: TrackingManifestStore) -> list[str]
             content_type=video.content_type,
             live_status=video.live_status,
             actual_start_at=getattr(video, "actual_start_at", None),
+            actual_start_backfill_run=getattr(video, "actual_start_backfill_run", None),
         )
         for video in videos
     ]
