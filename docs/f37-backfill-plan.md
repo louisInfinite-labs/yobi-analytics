@@ -81,6 +81,10 @@ $env:YOBI_HISTORY_BUCKET = '<history bucket>'; python scripts\backfill\rollback_
 
 Then add `--execute --yes` instead of `--reconcile`. Run it while no backfill is running and outside the daily pipeline.
 
+**A rollback is not finished when `--execute` reports `COMPLETE`.** A history writer that read an item before its removal can put the value back, with
+either switch setting. Required: after the next daily pipeline run the same command with `--verify` (read only). Only `VERIFIED` (exit 0) finishes the
+rollback; on `NOT VERIFIED` run `--execute` again and verify after the following pipeline. Check any value it reports as `reobserved`. Verify **every ledger** that was used (the pilot's and each batch run's): one `--verify` covers one ledger.
+
 The rollback does **not** rely on the outcome the ledger recorded. It reads each video and removes a value only when the stored run id is one of this ledger's
 (review finding F2: a write whose answer was lost is recorded `failed`, a resent one could be `rejected`; both are found and removed).
 
@@ -96,7 +100,7 @@ The rollback does **not** rely on the outcome the ledger recorded. It reads each
   them: only after that check.
 - `PARTIAL` (exit 1): a read, removal or manifest patch failed. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
   stopped run is finished and a repeated one changes nothing.
-- A history worker that read an item before its removal can store the value and id again. Run the rollback once more after the daily pipeline; it removes them.
+- A history worker that read an item before its removal can store the value and id again: `--verify` finds it and the next `--execute` removes it.
 - A line cut off by a stopped process is ignored and repaired; any other damaged line stops the tool before it reads or writes data.
 - Ranking results change at the next daily reducer run. A switched-on writer may observe a removed start again: switch the writers off first if the field must
   stay absent.

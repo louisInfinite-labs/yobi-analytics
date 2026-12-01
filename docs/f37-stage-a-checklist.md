@@ -169,6 +169,9 @@ aws apigatewayv2 update-stage --api-id $Api --stage-name '$default' --route-sett
 
 Undo with `aws apigatewayv2 delete-route-settings --api-id $Api --stage-name '$default' --route-key $Route`. Gate C then also shows this one stage change.
 
+`terraform/api_gateway.tf` declares no route settings on this stage, so a later Terraform apply of the stage would **remove this limit**. Before any such apply,
+add the setting to the stage resource; afterwards check it is still there.
+
 ## 6. Gate B: the new route
 
 Expected: `200` (or `503` `RANKING_NOT_READY`), then `400`, then `404` for the writing method, then `*`.

@@ -36,7 +36,7 @@ Nothing here is authorized by this document. Do one step at a time; a failed pas
 | 8 | Real-data acceptance, uploads (R1 to R7) | owner | every row passes | delete the route |
 | 9 | Writer functions rebuilt from the merged head and deployed **with the switch off** | Production function approval, after step 4 | Stage B gates; no `actualStartAt` appears | that function's previous package |
 | 10 | Switch on: history worker, watch one daily pipeline; then lifecycle | Production function approval | gates; no throttles, no "kept changing" warnings | switch off: lifecycle first, then history worker |
-| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first) |
+| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first; finished only when `--verify` passes after the next daily pipeline) |
 | 12 | Real-data acceptance, livestreams (R1 to R9) | owner | every row passes | as step 10 or 11 |
 | 13 | Production website with `VITE_ON_THIS_DAY_ENABLED=true` | Production Hosting approval; parity re-check first | site checks pass | Hosting rollback, or rebuild without the variable |
 
@@ -108,7 +108,8 @@ No permission is confirmed: an account administrator must check. All six functio
 | Used by | Action | Resource | Declared in `terraform/manual-iam` | Evidence from live behaviour |
 |---|---|---|---|---|
 | API (Stage A) | `s3:GetObject` | history bucket, `video-ranking/*` | yes (`policy-lambda-history-access.json`) | `/videos/recent` reads the same objects |
-| API (Stage A) | `dynamodb:Query` | `YobiTopicCatalog` | yes (`policy-lambda-topic-catalog-access.json`) | `/topics` reads it |
+| API (Stage A) | `s3:ListBucket` | history bucket | yes (`policy-lambda-history-access.json`) | without it a not-yet-written day reads as denied and the request answers 500 instead of using an earlier day |
+| API (Stage A) | `dynamodb:Query` | `YobiTopicCatalog` | yes (`policy-lambda-topic-catalog-access.json`) | `/topics` reads it. **A missing grant causes no server error**: the code logs a warning and uses its smaller built-in topic list, so a topic that is only in the catalog answers 400 |
 | history worker (B2, only once switched on) | `dynamodb:GetItem`, `dynamodb:PutItem` | `YobiVideoMaster` | yes | the new conditional `PutItem` has never run live |
 | lifecycle (B3) | `dynamodb:UpdateItem` | `YobiVideoMaster` | not found | the live function already updates items |
 | existing writers | `dynamodb:BatchWriteItem` | `YobiVideoMaster` | not found | existing behaviour |
@@ -133,6 +134,10 @@ aws iam simulate-principal-policy --policy-source-arn $Role --action-names dynam
 
 ```powershell
 aws iam simulate-principal-policy --policy-source-arn $Role --action-names s3:GetObject --resource-arns "arn:aws:s3:::yobi-analytics-history/video-ranking/check.json" --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output table
+```
+
+```powershell
+aws iam simulate-principal-policy --policy-source-arn $Role --action-names s3:ListBucket --resource-arns "arn:aws:s3:::yobi-analytics-history" --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output table
 ```
 
 Also read the policies themselves, to see whether anything grants more than expected (the role can write, so the route is read-only only because of its code):
@@ -162,7 +167,7 @@ approval.
 | HTTP API stage | rate 10 per second, burst 20; whether one pool or per route is unconfirmed | unchanged |
 | The new route | does not exist | recommended: rate 5, burst 10 (checklist step 5a), so date browsing cannot take the whole allowance |
 | API function | reserved concurrency 50, shared by every route | unchanged |
-| The app | | at most one On this day request per 300 ms per visitor; a 429 is retried twice, then the view says the service is busy |
+| The app | | at most one On this day request per 300 ms per visitor, and about one a second while a date step is held down; a 429 is retried twice, then the view says the service is busy |
 | Cache | none | none: each request reads the ranking object (and the catalog for a topic filter) |
 
 A client that ignores the app's pacing is limited only by the stage and route settings. After P2, watch the API's `Count`, `4xx`, `5xx` and `Latency` metrics
@@ -264,7 +269,7 @@ upload** and compare; earlier hashes (`9QHW...`, `tFBT...`, `/asu...`, `FyjC...`
 | collector-b0 | `DYrsZhM7l6wHx/VQxtydrjhROCNCVg6vgIxWpB1WIwg=` |
 | history-worker-b0 | `TF2i2m1VI4NK+jwyOcW34/nbncgEzthvVRQdCXsXWxs=` |
 | ranking-reducer-full | `/WVLUQrBoysSgd7b48TKr7/kVRrAY5r+6zpW0AfeF+A=` |
-| history-worker-full | `mXpBZxalPIqFY8dbk45ljnmHgVYBt3m/1FFBUeUe/jM=` |
+| history-worker-full | `7p+6pdnuYV4Lim+D57XfEStZ6JL0z5GtpRnW3sOM3gI=` (rebuilt after the review fixes to the history worker; `mXpB...` is outdated) |
 | livestream-lifecycle-full | `ocZIMKyThJ7dxQ0wEVDKnyd9WDkitFUnGfXvgy0f/Ic=` |
 
 The Stage B builder script is kept outside the repository.
@@ -283,7 +288,9 @@ Gate after each step (stop and roll back that function on any failure):
 
 1. Before the first update, upload every live zip and its rollback target from the durable folder to a new rollback prefix in the artifacts bucket, and compare
    hashes. The zips are about 77 MB, above Lambda's direct-upload limit, so both deploy and rollback go through S3.
-2. Restore code only: `aws lambda update-function-code --function-name <name> --s3-bucket <bucket> --s3-key <prefix>/<rollback zip>`, then
+2. **Before returning the history worker to an earlier package, switch the lifecycle off** (and finish or stop any backfill): an unguarded history
+   worker can overwrite a completion and start that a switched-on writer stores during its run.
+   Restore code only: `aws lambda update-function-code --function-name <name> --s3-bucket <bucket> --s3-key <prefix>/<rollback zip>`, then
    `aws lambda wait function-updated --function-name <name>`.
 3. Confirm `CodeSha256` equals the rollback target's hash (live table above, or `history-worker-b0` / `collector-b0` after B2). Nothing else changes in a
    deploy, so environment, role, timeout, memory, concurrency and schedules need no restore. A published version is a record only: without aliases, `$LATEST`
@@ -306,7 +313,8 @@ Gate after each step (stop and roll back that function on any failure):
 - Input is validated (month and day, time zone, topic, content type, creator id length); bad input is a 400 and unexpected failures are a plain 500.
 - Only `GET` exists. The request path reads one ranking object and, for a topic filter, the topic catalog; tests fail on any other AWS call.
 - No sign-in and no cache. The function's concurrency (50) is shared with the whole API, and so is any account limit; the new route has no throttle of
-  its own unless step 5a of the checklist sets one. The app starts at most about three On this day requests a second per visitor.
+  its own unless step 5a of the checklist sets one. The app starts at most about three On this day requests a second per visitor (about one while a date step
+  is held down).
 - Writes are prevented by the code path only: the existing role has write permissions.
 - Never exercised against a real API Gateway or real data yet.
 

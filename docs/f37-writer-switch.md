@@ -74,4 +74,6 @@ Nothing ran against real AWS.
    once starts exist.
 
 Terraform does not declare this variable: a later `terraform apply` that updates a writer function's environment would remove it, which switches writing off.
+If it did so for the history worker alone, the lifecycle would stay on while the worker writes unguarded, which can lose a completion and its start. **Switch
+the lifecycle off before any Terraform apply that touches a writer function**, and check both switches afterwards.
 The identity that toggles needs `lambda:GetFunctionConfiguration` and `lambda:UpdateFunctionConfiguration` (not verified).

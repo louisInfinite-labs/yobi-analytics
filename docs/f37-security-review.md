@@ -30,8 +30,8 @@ F4 severity was raised after the closer look: the wrong date needed only one suc
   same time. It is listed (`NEEDS REVIEW`) and removed only with `--remove-unproven`.
 - Ownership survives only if every writer that replaces a whole item keeps `actualStartBackfillRun`. The only such rewriter of existing items is the history
   worker; its two candidates keep it (58 of 58 over two runs). A package built from older code would drop it, and today's live package drops the start too.
-- A history worker that read an item before its removal can write the value and id back. A later rollback run removes it; nothing prevents the window, so run
-  the rollback outside the daily pipeline.
+- A history worker that read an item before its removal can write the value and id back, although the run that removed it reported `COMPLETE`. Nothing
+  prevents the window: a rollback is finished only when `--verify`, run after the next daily pipeline, passes.
 - The tools were exercised only on simulated AWS. The rollback needs `dynamodb:GetItem` in addition to `UpdateItem` (not verified).
 
 ## Needs validation against the real service
@@ -49,10 +49,10 @@ F4 severity was raised after the closer look: the wrong date needed only one suc
 | Area | What was checked |
 |---|---|
 | Input validation | 1,051 requests per data set against the exact API release package (repeated 2026-12-01 with the new package): every app selection plus malformed and hostile values. Answers were only 200, 400, 404 and 503; no 500. Creator ids are checked against the roster before any storage key is built; topic, content type and flags are closed lists |
-| Request path | Only `s3:GetObject` and `dynamodb:Query` calls were made |
+| Request path | Only `s3:GetObject` and `dynamodb:Query` calls were made. The role also needs `s3:ListBucket` so that a day not yet written reads as missing rather than denied |
 | Error answers | `{error[, code]}` only; no bucket, ARN, table name or trace. A rejected value is echoed inside the JSON message |
 | Authentication and write protection | The route needs none by design and has no writing method. Other client and admin routes keep their own checks; tests cover cross-visitor and admin refusal |
-| App | No HTML injection sinks added; requests are anonymous `GET`s without headers; at most one per 300 ms; the feature is off unless the build sets `VITE_ON_THIS_DAY_ENABLED=true` |
+| App | No HTML injection sinks added; requests are anonymous `GET`s without headers; at most one per 300 ms (about one a second while a date step is held down); the feature is off unless the build sets `VITE_ON_THIS_DAY_ENABLED=true` |
 | Backfill guards | Dry run by default; writes need `--execute --yes --writers-deployed` and a bucket name; conditional, never overwrites; paced; ledger written before each write |
 | Packaging | The API builder refuses any base but the pinned live package, changes two files by insertion only, adds none. Neither changed file writes anything |
 | New attribute | `actualStartBackfillRun` appears in no API answer and not in the manifest or ranking results; the pre-F37 code reads a record that carries it |
@@ -70,7 +70,7 @@ read. Detailed readings are kept outside this public repository.
 
 **No IAM permission is verified.** Read only. Record the output; add no permission without the owner's approval.
 
-1. Run the three `simulate-principal-policy` commands in [the release plan](f37-release-plan.md) (P1). Expected: `allowed` for every row.
+1. Run the `simulate-principal-policy` commands in [the release plan](f37-release-plan.md) (P1). Expected: `allowed` for every row.
 2. Run `list-role-policies`, `list-attached-role-policies` and `get-role-policy` for each name. Record every `Allow` on `dynamodb:*`, `s3:*`, `lambda:*`,
    `iam:*` or `Resource: "*"`: the public route runs with all of it.
 3. Compare the live policies with `terraform/manual-iam/` and record every difference.
