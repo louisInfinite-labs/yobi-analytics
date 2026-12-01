@@ -29,12 +29,19 @@ F4 severity was raised after the closer look: the wrong date needed only one suc
 - A copy that carries no run id is **never** removed, even when the ledger says `written`: the history worker or lifecycle may have stored the same time.
   Unless every write of it was refused, it is ambiguous: listed (`NEEDS REVIEW`), blocking `--verify` until a person records that it stays. No option
   removes it.
+- A history writer that holds the identical time on its own authority removes the run id, so such values are kept, not removed. The history worker
+  decides "on its own authority" from what the manifest held when its run started; a completion reporting the stored start always counts. The more the
+  backfill overlaps switched-on writers, the more values need a person.
+- A copy with this ledger's run id but another time is kept and listed.
 - Ownership survives only if every writer that replaces a whole item or manifest entry keeps `actualStartBackfillRun`. The writer candidates built from
   this code keep it. A package built from older code would drop it (its values then stay), and today's live packages drop the start too.
-- The ledger is the evidence: a file that is not a ledger of this bucket and table is refused. Whole lines cut from its end cannot be detected.
+- The ledger is the evidence: a file that is not a ledger of this bucket and table is refused. `--verify` scans every stored start for run ids the file
+  does not account for, which exposes missing lines and other runs. Not detectable: a value that lost its run id and whose lines are gone. The account and
+  region are not recorded, and `--other-run` and an acceptance rest on the operator's judgement.
 - A history worker that read an item before its removal can write the value and id back, although the run that removed it reported `COMPLETE`. Nothing
   prevents the window: a rollback is finished only when `--verify`, run after the next daily pipeline, passes.
-- The tools were exercised only on simulated AWS. The rollback needs `dynamodb:GetItem` in addition to `UpdateItem` (not verified).
+- The tools were exercised only on simulated AWS. The rollback needs `dynamodb:GetItem` in addition to `UpdateItem`, and `Scan` for `--verify` (not
+  verified).
 
 ## Needs validation against the real service
 

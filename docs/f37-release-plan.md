@@ -261,17 +261,17 @@ rollback prefix.
 Windows: history-worker and ranking-reducer outside 17:30-18:30 JST; collector between discovery windows; lifecycle any time, then watch two 5-minute cycles.
 One function per window.
 
-CodeSha256 of the local builds of 2026-12-01 that keep the backfill's run id in the manifest (this source on the saved 2026-11-26 live packages).
+CodeSha256 of the local builds of 2026-12-01 from this source on the saved 2026-11-26 live packages.
 **Rebuild from the merged head before any upload** and compare. Every earlier build is outdated: never upload one (`9QHW...`, `tFBT...`, `/asu...`,
-`FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest).
+`FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest; `om6s...`, `e02b...` keep a run id on a time the history writer also holds).
 
 | Candidate | CodeSha256 |
 |---|---|
 | collector-b0 | `xRaFc5EmSySYLN35GHN4A95CuYYjm2eXBxmRL9f9mF4=` |
 | history-worker-b0 | `NdJCmfzKQ5hksCZbnqE8DOBsCKgmkJbfm6zTa7q/95c=` |
 | ranking-reducer-full | `YgKSIgQQrf+7FXmlBxFElbJ63Q1Ywf6ouxyczhPSfeM=` |
-| history-worker-full | `om6sp0rnJ91JApi6+sA8L1uVAAObIcXybiPFwATG8C4=` |
-| livestream-lifecycle-full | `e02baFP1MgGuecZjfr9gfgsEvXaUiLEulnKypUTwAlo=` |
+| history-worker-full | `B4ytsR8oMsP6Ei/wSyMUsCk7q/FjbKgZfu9i1iIj5tQ=` |
+| livestream-lifecycle-full | `pYIntF6+rKwijKDNmRHkJ7CrqlQ/T+FNhuDw47VsA5I=` |
 
 The Stage B builder script is kept outside the repository.
 

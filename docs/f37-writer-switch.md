@@ -24,8 +24,9 @@ It protects only packages built from this code. Commits up to `292ad69` do **not
 | API | no switch: Stage A has no writer | same |
 | backfill script | not packaged and not gated by the variable: guarded by `--execute --yes --writers-deployed` | same |
 
-**Never switched off:** reading a stored start (and the backfill run id beside it, in Video Master and the manifest) and writing both back unchanged. That is what protects collected data when
-the switch is off.
+**Never switched off:** reading a stored start (and the backfill run id beside it, in Video Master and the manifest) and writing both back. That is what
+protects collected data when the switch is off. The start is never changed; the one exception for the id: when the manifest holds the same start without
+it, the history worker writes both copies without it, so the rollback keeps the value ([backfill plan](f37-backfill-plan.md), "Rollback").
 
 **Order matters.** On: history worker first, then lifecycle, then any backfill. Off: backfill finished or stopped, lifecycle, then history worker. The
 history worker's batched write (switch off) can replace a start that another writer stores between its read and its write.
@@ -51,7 +52,7 @@ history worker's batched write (switch off) can replace a start that another wri
 | Same test file | nothing packaged calls the backfill's writer; only the lifecycle passes a start to the status update |
 | Candidates rebuilt on the saved live packages, switch unset, against **today's live packages** (history worker, reducer, collector, lifecycle) | same outside requests, write calls, read answers and stored data (apart from the two new, empty manifest columns); no start stored |
 | Same candidates, switch `true` | starts stored; nothing else differs from live |
-| Data holding starts, then each candidate with the switch unset | 58 of 58 starts kept; backfill run ids kept by both history-worker candidates over two daily runs. Control: today's live history worker erases all 58, today's live collector erases them from the manifest |
+| Data holding starts, then each candidate with the switch unset | 58 of 58 starts kept. Backfill run ids, over two daily runs of both history-worker candidates: all kept where Video Master and the manifest carry them; where only Video Master does, `b0` keeps them and `full` drops them (the value is then kept by a rollback). Control: today's live history worker erases all 58, today's live collector erases them from the manifest |
 | Deliberately broken code (switch ignored in the worker or lifecycle, guarded write forced, default turned on) | each is caught by a test |
 
 Nothing ran against real AWS.
