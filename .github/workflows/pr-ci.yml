@@ -205,6 +205,8 @@ jobs:
           tests/f37_validation/test_backfill_reconciliation_on_moto.py
           tests/f37_validation/test_rollback_ownership_on_moto.py
           tests/f37_validation/test_rollback_evidence_on_moto.py
+          tests/f37_validation/test_file_safety_on_moto.py
+          tests/f37_validation/test_frozen_clock.py
           tests/test_rolling_deploy_gate.py
           tests/f37_validation/test_writer_package_switch_off.py
           tests/f37_validation/test_actual_start_recovery.py

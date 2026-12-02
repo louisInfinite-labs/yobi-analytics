@@ -18,6 +18,8 @@ from tests.api.test_videos_on_this_day_api import _ids, _live, _query, _upload, 
 from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
 from tracking.video_master import Video, normalize_actual_start
 
+pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
+
 AMBIGUOUS = [
     "2024-03-15T10:00:00",           # no offset
     "2024-03-15T00:30:00.500000",    # no offset, fraction

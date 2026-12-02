@@ -21,6 +21,8 @@ from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa:
 )
 from tracking.tracking_manifest import ManifestEntry, deserialize_manifest, patch_shard, publish_tracking_manifest, serialize_manifest
 
+pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
+
 TARGET = IDS[0]
 OBSERVED = {"title": "t", "publishedAt": "2024-03-15T05:00:00Z", "viewCount": 5, "contentType": "live", "liveStatus": "completed",
             "actualStartTime": RAW_START}

@@ -41,6 +41,8 @@ Safety: dry run by default (no YouTube client, no API key, no AWS write; with --
 --execute needs --yes, --writers-deployed (the operator confirms the start-preserving writer functions are live: older ones erase
 stored starts), YOBI_HISTORY_BUCKET and the aws source; idempotent (a re-run plans only what still lacks a start);
 resumable (checkpoint file); quota exhaustion or too many consecutive failures stop the run after persisting what was fetched.
+Files: a report may replace only an earlier report, never a ledger, a checkpoint or any other file; a checkpoint must be one (else exit 2 before any
+data is read); an executing run holds a lock on its ledger and checkpoint, so a second process using either is turned away.
 No recurring scheduler.
 
 Exit codes: 0 clean dry run or COMPLETE; 1 PARTIAL/FAILED; 2 a guard refused to start (nothing was written).
@@ -49,10 +51,12 @@ Exit codes: 0 clean dry run or COMPLETE; 1 PARTIAL/FAILED; 2 a guard refused to 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -61,7 +65,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
@@ -119,6 +123,19 @@ class CatalogRow:
     backfill_run: str | None = None
 
 
+_REPLACE_ATTEMPTS = 5
+CHECKPOINT_KEYS = frozenset({"settled", "manifestPending", "manifestPendingRuns"})
+
+
+class CheckpointError(ValueError):
+    """The file is not a usable checkpoint."""
+
+
+def _is_text_map(value: Any) -> bool:
+    """Whether the value is a JSON object whose keys and values are all text."""
+    return isinstance(value, dict) and all(isinstance(key, str) and isinstance(item, str) for key, item in value.items())
+
+
 @dataclass
 class Checkpoint:
     """Resumable state, saved after every batch: ids settled without a start, and written starts not yet mirrored to the manifest."""
@@ -130,12 +147,18 @@ class Checkpoint:
 
     @classmethod
     def load(cls, path: Path | None) -> "Checkpoint":
-        """Read the checkpoint file (an absent path or file is a fresh checkpoint)."""
+        """Read the checkpoint file (an absent path is a fresh checkpoint); raises CheckpointError for a file that is not one."""
         if path is None or not path.exists():
             return cls(path=path)
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return cls(settled=dict(raw.get("settled", {})), manifest_pending=dict(raw.get("manifestPending", {})), path=path,
-                   manifest_pending_runs=dict(raw.get("manifestPendingRuns", {})))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise CheckpointError("not a readable JSON file") from None
+        known = isinstance(raw, dict) and set(raw) <= CHECKPOINT_KEYS and {"settled", "manifestPending"} <= set(raw)
+        if not known or not all(_is_text_map(value) for value in raw.values()):
+            raise CheckpointError("not a checkpoint of this tool (a ledger, a report or another file?)")
+        return cls(settled=dict(raw["settled"]), manifest_pending=dict(raw["manifestPending"]), path=path,
+                   manifest_pending_runs=dict(raw.get("manifestPendingRuns", {})))  # a file of an older version has no run map
 
     def save(self) -> None:
         """Atomically persist the checkpoint (no-op without a path)."""
@@ -144,7 +167,14 @@ class Checkpoint:
         tmp = _checkpoint_files(self.path)["the checkpoint's temporary file"]
         state = {"settled": self.settled, "manifestPending": self.manifest_pending, "manifestPendingRuns": self.manifest_pending_runs}
         tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, self.path)
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:  # Windows refuses while a dry run or probe has the file open for a moment
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.05)
 
 
 class Pacer:
@@ -368,24 +398,54 @@ def _same_file(one: Path, other: Path) -> bool:
 
 def _starts_like_a_ledger(path: Path) -> bool:
     """Whether the file's first line is a ledger's run record, whatever follows (a damaged ledger is still evidence)."""
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return False
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            first = next((line for line in handle if line.strip()), "")
+    except OSError:  # unreadable here (in use, or no right to it): never a file this run can have meant to replace
         return False
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        first = next((line for line in handle if line.strip()), "")
     record = _ledger_record(first)
     return record is not None and record.get("ledger") == LEDGER_TYPE
 
 
-def overwrite_refusal(ledger: Path, outputs: dict[str, Path]) -> str | None:
-    """Why writing these files could destroy a ledger, or None: an output that is this run's ledger, another output, or any existing ledger. Without
-    a ledger no tool here can remove what was written."""
-    taken = {"--ledger": ledger}
-    for name, path in outputs.items():
+def _not_a_report(path: Path) -> str | None:
+    """Why an existing file may not be replaced by a report, or None when it may (absent, empty, or the JSON object an earlier report was)."""
+    if not path.exists():
+        return None
+    if not path.is_file():
+        return "is not a file"
+    try:
+        text = path.read_text(encoding="utf-8-sig")  # a report saved with a byte order mark (PowerShell) is still a report
+        raw = json.loads(text) if text.strip() else {"status": ""}
+    except (OSError, ValueError):
+        return "is an existing file that is not a report (not readable JSON)"
+    if not isinstance(raw, dict):
+        return "is an existing file that is not a report (a JSON list, such as a list of reviewed values)"
+    if CHECKPOINT_KEYS & set(raw):
+        return "is an existing checkpoint, which it would overwrite"
+    return None if isinstance(raw.get("status"), str) else "is an existing file that is not a report (it has no status)"
+
+
+def overwrite_refusal(ledger: Path, outputs: dict[str, Path], *, report: Path | None = None, reserved: dict[str, Path] | None = None) -> str | None:
+    """Why writing these files could destroy evidence or progress, or None.
+
+    `outputs` are files the run saves (checkpoint and its temporary and lock files), `report` the optional report, `reserved` files it only reads. None
+    may be this run's ledger, one another, or an existing ledger; a report may replace only an earlier report. Without a ledger no tool here can
+    remove what was written."""
+    if any(_same_file(ledger, lock_file_for(path)) for path in outputs.values()):
+        return "--ledger names the lock file of another file of this run"
+    reading = {"--ledger": ledger, **(reserved or {})}
+    taken = {**reading, **{f"the lock file of {name}": lock_file_for(path) for name, path in [*reading.items(), *outputs.items()]}}
+    for name, path in [*outputs.items(), *([("--report-file", report)] if report else [])]:
         clash = next((other for other, used in taken.items() if _same_file(path, used)), None)
         if clash:
             return f"{name} and {clash} name the same file"
         if _starts_like_a_ledger(path):
             return f"{name} names an existing ledger, which it would overwrite"
+        why = _not_a_report(path) if report is not None and path is report else None
+        if why:
+            return f"{name} {why}"
         taken[name] = path
     return None
 
@@ -393,6 +453,102 @@ def overwrite_refusal(ledger: Path, outputs: dict[str, Path]) -> str | None:
 def _checkpoint_files(path: Path) -> dict[str, Path]:
     """The checkpoint and the temporary file each save writes before renaming it."""
     return {"--checkpoint": path, "the checkpoint's temporary file": path.with_suffix(path.suffix + ".tmp")}
+
+
+class FileInUseError(RuntimeError):
+    """Another backfill or rollback process holds the file."""
+
+
+class LockFileError(FileInUseError):
+    """The lock file beside the file cannot be made (for example a folder that is not writable), so nothing can be said to be locked."""
+
+
+def lock_file_for(path: Path) -> Path:
+    """The companion file whose operating-system lock stands for `path` (the same for every spelling or link of it)."""
+    real = Path(os.path.normcase(os.path.realpath(path)))
+    return real.with_name(real.name + ".lock")
+
+
+def _open_lock_file(lock: Path) -> Any:
+    """Open (making it if needed) the lock file for locking; an existing one this account may only read is locked through a read handle."""
+    try:
+        return open(lock, "ab")  # noqa: SIM115 - closed by exclusive_use
+    except OSError:
+        if not lock.is_file():
+            raise
+        return open(lock, "rb")  # noqa: SIM115 - the lock does not need a write right
+
+
+def _lock_now(handle: Any) -> None:
+    """Take an exclusive lock on the open file without waiting; raises OSError when another process holds it."""
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextlib.contextmanager
+def exclusive_use(files: dict[str, Path], *, optional: bool = False) -> Iterator[None]:
+    """Hold an exclusive lock on every named file for the whole block, or raise FileInUseError without waiting.
+
+    A lock file that cannot be made raises LockFileError, or with `optional` (a read-only look) is reported and skipped.
+
+    The lock lives on a companion file next to each one and is released by the operating system when the process ends, however it ends, so a
+    killed run never leaves a lock behind. It stops other runs of these two tools only; it does not stop a writer function or a person."""
+    handles: list[Any] = []
+    try:
+        for name, path in files.items():
+            try:
+                handle = _open_lock_file(lock_file_for(path))
+            except OSError:
+                if optional:
+                    print(f"warning: no lock file could be made for {name} ({path.name}); continuing without one (this run only reads)", file=sys.stderr)
+                    continue
+                raise LockFileError(f"{name} ({path.name}) cannot be locked: its lock file cannot be made in that folder") from None
+            handles.append(handle)
+            try:
+                _lock_now(handle)
+            except OSError:
+                raise FileInUseError(f"{name} ({path.name}) is in use by another backfill or rollback process") from None
+        yield
+    finally:
+        for handle in reversed(handles):
+            handle.close()
+
+
+def write_report(path: Path, summary: dict[str, Any], ledger: Path) -> bool:
+    """Write the report through a temporary file, after checking once more that `path` may still be replaced.
+
+    Returns False, with the reason printed and no temporary file left, when it may not or cannot be written. The run's own work is already done then:
+    the caller reports its result and exits 1."""
+    refusal = overwrite_refusal(ledger, {}, report=path)
+    if refusal:
+        print(f"The report ({path.name}) was not written, although the run itself finished: {refusal}.")
+        return False
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
+            temporary = handle.name
+            handle.write(json.dumps(summary, indent=2, sort_keys=True))
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(temporary, path)
+                return True
+            except PermissionError:  # Windows refuses while a reader has the report open for a moment
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.05)
+    except OSError as exc:
+        print(f"The report ({path.name}) was not written, although the run itself finished: {type(exc).__name__}: {exc}.")
+    finally:
+        if temporary is not None and Path(temporary).exists():
+            Path(temporary).unlink(missing_ok=True)
+    return False
 
 
 def scan_catalog_items(
@@ -797,14 +953,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.execute and not args.writers_deployed:
         print("Refusing to write without --writers-deployed: older writer functions erase stored starts (nothing was written).")
         return 2
-    outputs = _checkpoint_files(Path(args.checkpoint)) if args.execute else {}  # only an executing run saves a checkpoint
-    if args.report_file:
-        outputs["--report-file"] = Path(args.report_file)
-    refusal = overwrite_refusal(Path(args.ledger), outputs)
+    checkpoint_path, ledger_path = Path(args.checkpoint), Path(args.ledger)
+    outputs = _checkpoint_files(checkpoint_path) if args.execute else {"--checkpoint": checkpoint_path}  # a dry run reads it; only a run that executes saves it
+    refusal = overwrite_refusal(ledger_path, outputs, report=Path(args.report_file) if args.report_file else None)
     if refusal:
         print(f"{refusal}; nothing was written.")
         return 2
+    try:
+        with exclusive_use({"--ledger": ledger_path, "--checkpoint": checkpoint_path} if args.execute else {}):
+            return _run(args, bucket_name)
+    except FileInUseError as exc:
+        print(f"{exc}; nothing was written.")
+        return 2
 
+
+def _run(args: argparse.Namespace, bucket_name: str | None) -> int:
+    """The rest of main, with the files it writes held (see exclusive_use)."""
+    try:
+        checkpoint = Checkpoint.load(Path(args.checkpoint))
+    except CheckpointError as exc:
+        print(f"--checkpoint cannot be used ({exc}); nothing was written.")
+        return 2
     if args.execute and Path(args.ledger).exists() and Path(args.ledger).stat().st_size:
         from stores.dynamodb_store import VIDEO_MASTER_TABLE
 
@@ -851,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
         creator_ids=creator_ids,
         batch_size=args.batch_size,
         max_batches=args.max_batches,
-        checkpoint=Checkpoint.load(Path(args.checkpoint)),
+        checkpoint=checkpoint,
         retry_unavailable=args.retry_unavailable,
         manifest_store=manifest_store,
         youtube_factory=_real_youtube_factory,
@@ -861,10 +1030,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     summary["minutesOfWritingAtThisPace"] = round(summary["masterWritesPlannedMax"] / args.max_writes_per_second / 60, 1)
     _print_summary(summary)
-    if args.report_file:
-        Path(args.report_file).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+    report_written = write_report(Path(args.report_file), summary, Path(args.ledger)) if args.report_file else True
     print(f"\nRESULT: {summary['status']}")
-    return 0 if summary["status"] in (STATUS_DRY_RUN, STATUS_COMPLETE) else 1
+    return 0 if summary["status"] in (STATUS_DRY_RUN, STATUS_COMPLETE) and report_written else 1  # the run is over; a lost report makes it exit 1
 
 
 if __name__ == "__main__":

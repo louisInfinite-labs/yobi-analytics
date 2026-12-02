@@ -40,6 +40,10 @@ F4 severity was raised after the closer look: the wrong date needed only one suc
   region are not recorded, and `--other-run` and an acceptance rest on the operator's judgement.
 - A history worker that read an item before its removal can write the value and id back, although the run that removed it reported `COMPLETE`. Nothing
   prevents the window: a rollback is finished only when `--verify`, run after the next daily pipeline, passes.
+- File safety (backfill plan, "Files a run writes are protected"): a report replaces only an earlier report, never a ledger, checkpoint, review list or
+  other file; a checkpoint must be one; and a run that writes the ledger or checkpoint holds an operating-system lock on it, released when the process ends.
+  The lock stops other runs of these two tools only. Not covered: a writer function, a person, a copy of the ledger on another computer, and two hard links
+  to one file.
 - The tools were exercised only on simulated AWS. The rollback needs `dynamodb:GetItem` in addition to `UpdateItem`, and `Scan` for `--verify` (not
   verified).
 

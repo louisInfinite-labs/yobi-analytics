@@ -133,13 +133,35 @@ size below about five minutes) and all 16 manifest shards, looking for starts th
 
 - **The ledger is the evidence.** It starts with a record naming the run and the history bucket and table, and every run adds one. A file that is not such a
   ledger (an empty file, the checkpoint, a report), a damaged one, or a ledger of other data is refused with exit 2, by the rollback and by the backfill.
-  Both tools refuse a `--report-file` that names the run's ledger or any other existing ledger. An executing backfill, the only run that writes a
-  checkpoint, refuses the same for `--checkpoint` (and its temporary file) and requires report, checkpoint and ledger to differ. **A report can still
-  replace a checkpoint** (in a backfill dry run or probe, or in a rollback), so give each its own name; that costs repeated YouTube requests and a
-  manifest catch-up on the next run, not evidence. A start not written exactly as the backfill writes it is refused too. Missing lines are found only
+  A start not written exactly as the backfill writes it is refused too. Missing lines are found only
   through the run ids still stored: **a value that has also lost its run id, and whose ledger lines are gone, cannot be detected.** Keep every ledger
   unchanged, in a durable place, until the backfill is accepted. Without it no tool here removes the values. The ledger names the bucket and table, not
   the account or region: run it only where it was written.
+- **Files a run writes are protected, and refused with exit 2 before any data is read or written.**
+  - *Reports.* `--report-file` may name only a path that does not exist, an empty file, or an earlier report (a JSON object with a text `status`). It may
+    never name the run's ledger or any other ledger (a damaged one included), a checkpoint, the review list given to `--accept-kept`, a lock file, a
+    folder or any other file (a report saved by PowerShell with a byte order mark counts as a report; UTF-16 does not). This holds in every mode of
+    both tools, dry runs and probes included. The check is made at the start and again just before the report is written, through a temporary file
+    that replaces the old report in one step. If the path changed meanwhile, or the report cannot be put in place, the report is not written (nothing is left
+    behind), the run's result is still printed and the run exits 1 although its work is done: read the printed result, not the exit code alone (a `--verify` that prints `VERIFIED` but could not write its report exits 1).
+  - *Checkpoint.* An executing backfill also refuses a `--checkpoint` that is a ledger, the report or another output of the same run. Whatever the mode, a
+    checkpoint file must be one: a JSON object holding the maps `settled` and `manifestPending` (and the newer `manifestPendingRuns`) and nothing else. An
+    empty, damaged, unknown or wrongly typed file stops the run before Video Master is scanned or YouTube is asked. A checkpoint of an earlier version, without
+    the run map, is read and saved again with it; the starts it still lists reach the manifest **without a run id**, so the rollback leaves those manifest
+    copies for review and removes nothing it cannot prove. Saves replace the file in one step, so a killed run leaves the earlier checkpoint whole.
+  - *Two runs at once.* An executing backfill holds an operating-system lock on its ledger and on its checkpoint; the rollback holds one on its ledger for
+    `--execute`, `--accept-kept` and `--verify`. A second process that needs a locked file is turned away at once ("in use by another backfill or rollback
+    process", exit 2): the same ledger with another checkpoint, the same checkpoint with another ledger, and a verification during a rollback are all refused.
+    The dry runs, probes and `--reconcile` change nothing and are not blocked (on Windows a dry run reading the checkpoint at the very moment a save
+    replaces it can delay the save; the save retries a few times). The lock belongs to a companion file `<name>.lock` beside the file and is
+    released by the system when the process ends, killed or not, so an old `.lock` file left behind blocks nothing and may be deleted, but never delete one
+    while a run is active (on Linux that lets a second run in). On Windows the lock of a killed process can take a few milliseconds to be released, so a
+    rerun in that instant may be refused: run it again. A folder that cannot hold the lock file refuses `--execute`, `--accept-kept` and the backfill with
+    that reason; a read-only `--verify` there prints a warning and runs without a lock. A lock file that exists but that this account may only read
+    is locked through a read handle. It is not a protection
+    against a writer function, a person editing the file, or another computer working on a copy; use one ledger per run folder and keep it there.
+    Two names of one file (a link, another spelling) share the lock; two hard links to one file do not, and neither do two spellings that differ only
+    in case on a case-insensitive file system other than Windows.
 - `PARTIAL` (exit 1): a read, removal or manifest patch failed. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
   stopped run is finished and a repeated one changes nothing.
 - A line cut off by a stopped process is ignored and repaired by `--execute`; until then `--verify` refuses. Any other damaged line stops the tool before it

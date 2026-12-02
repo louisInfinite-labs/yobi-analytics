@@ -24,7 +24,7 @@ from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, pub
 from tracking.tracking_manifest import S3TrackingManifestStore
 from tracking.video_master import Video
 
-pytestmark = pytest.mark.usefixtures("actual_start_writes_on")  # these test what the writers store with the F37 switch on
+pytestmark = [pytest.mark.usefixtures("actual_start_writes_on", "frozen_clock")]  # these test what the writers store with the F37 switch on
 
 STARTED = {"title": "t", "publishedAt": "2026-11-24T09:00:00Z", "viewCount": 5, "contentType": "live", "liveStatus": "completed", "actualStartTime": "2026-11-24T10:00:00Z"}
 START = "2026-11-24T10:00:00+00:00"

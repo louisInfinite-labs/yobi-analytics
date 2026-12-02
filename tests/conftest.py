@@ -140,3 +140,11 @@ def no_external_network():
 def actual_start_writes_on(monkeypatch):
     """F37: the writer switch set to on, for tests of the writers' storing behaviour (it is off unless asked for)."""
     monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", "true")
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch):
+    """The wall clock stands at 2026-12-01 12:00 Tokyo for application and test modules (tests that build videos on fixed dates use this)."""
+    from tests.f37_validation import frozen_clock as clock
+
+    clock.freeze(monkeypatch)

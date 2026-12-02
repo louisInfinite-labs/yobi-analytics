@@ -17,7 +17,7 @@ from stores import dynamodb_store
 from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
 from tracking.video_master import Video
 
-pytestmark = pytest.mark.usefixtures("actual_start_writes_on")  # these test what the writers store with the F37 switch on
+pytestmark = [pytest.mark.usefixtures("actual_start_writes_on", "frozen_clock")]  # these test what the writers store with the F37 switch on
 
 START = "2026-11-24T10:00:00+00:00"
 

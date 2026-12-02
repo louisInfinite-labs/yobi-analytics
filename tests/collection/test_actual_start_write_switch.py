@@ -18,6 +18,8 @@ from tests.tracking.test_livestream_lifecycle import _live_then_vanish, _probe, 
 from tracking.tracking_manifest import S3TrackingManifestStore
 from tracking.video_master import ACTUAL_START_WRITES_ENV, Video, VideoMasterError, actual_start_writes_enabled
 
+pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
+
 START = "2026-11-24T10:00:00+00:00"
 OFF_VALUES = [None, "", "false", "TRUE", "True", "1", "yes", " true", "true "]
 

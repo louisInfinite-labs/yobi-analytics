@@ -22,6 +22,8 @@ from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, pub
 from tracking.tracking_manifest import S3TrackingManifestStore
 from tracking.video_master import Video
 
+pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
+
 
 @pytest.fixture
 def world(monkeypatch):

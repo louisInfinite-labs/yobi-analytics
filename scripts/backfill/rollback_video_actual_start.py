@@ -38,7 +38,8 @@ data loss: DynamoDB point-in-time recovery into a new table.
 
 Safety: dry run by default (reads only the ledger); --reconcile and --verify also read Video Master and the manifest and write nothing; --execute needs
 --yes and --accept-kept needs --yes (it writes only the ledger); all but the dry run need YOBI_HISTORY_BUCKET, and the ledger must name that bucket and
-this Video Master table; reads and writes are paced; one rollback or backfill at a time per ledger.
+this Video Master table; reads and writes are paced; one rollback or backfill at a time per ledger (--execute, --accept-kept and --verify hold a lock on it
+and a second process is turned away); --report-file may replace only an earlier report, never a ledger, a checkpoint, the --accept-kept file or any other file.
 
 Exit codes: 0 dry run, or nothing failed and nothing ambiguous (--verify: VERIFIED); 1 PARTIAL (something failed: re-run), NEEDS REVIEW (ambiguous
 copies were left) or NOT VERIFIED; 2 a guard refused to start, including a file that is not a usable ledger.
@@ -64,11 +65,14 @@ from botocore.exceptions import ClientError  # noqa: E402
 from scripts.backfill.backfill_video_actual_start import (  # noqa: E402
     DEFAULT_MAX_READ_UNITS_PER_SECOND,
     DEFAULT_MAX_WRITES_PER_SECOND,
+    FileInUseError,
     Ledger,
     LedgerEntry,
     LedgerError,
     Pacer,
+    exclusive_use,
     overwrite_refusal,
+    write_report,
     scan_catalog_items,
 )
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video  # noqa: E402
@@ -434,10 +438,22 @@ def main(argv: list[str] | None = None) -> int:
         print("YOBI_HISTORY_BUCKET is not configured; refusing to run.")
         return 2
     ledger_path = Path(args.ledger)
-    refusal = overwrite_refusal(ledger_path, {"--report-file": Path(args.report_file)} if args.report_file else {})
+    refusal = overwrite_refusal(ledger_path, {}, report=Path(args.report_file) if args.report_file else None,
+                                reserved={"--accept-kept": Path(args.accept_kept)} if accepting else None)
     if refusal:
         print(f"{refusal}; nothing was written.")
         return 2
+    try:
+        held = {"--ledger": ledger_path} if (args.execute or args.verify or accepting) and ledger_path.is_file() else {}  # a missing file is refused by the load
+        with exclusive_use(held, optional=args.verify):  # a read-only look needs no lock when none can be made
+            return _run(args, ledger_path, bucket_name or "", accepting=accepting, reads=reads)
+    except FileInUseError as exc:
+        print(f"{exc}; nothing was read or written.")
+        return 2
+
+
+def _run(args: argparse.Namespace, ledger_path: Path, bucket_name: str, *, accepting: bool, reads: bool) -> int:
+    """The rest of main, with the ledger held when this run writes it or declares the rollback finished."""
     try:
         loaded = Ledger.load(ledger_path)
     except (OSError, LedgerError) as exc:
@@ -504,14 +520,13 @@ def main(argv: list[str] | None = None) -> int:
     elif clean and not args.execute:
         summary["status"] = STATUS_RECONCILED
     _print_summary(summary)
-    if args.report_file:
-        Path(args.report_file).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+    report_written = write_report(Path(args.report_file), summary, ledger_path) if args.report_file else True
     print(f"\nRESULT: {summary['status']}")
     for reason in summary.get("notVerifiedReasons", ()):
         print(f"  - {reason}")
     if args.execute and (summary["removed"] or summary["manifestEntriesCleared"]):
         print(NOT_FINAL_NOTE)
-    return 0 if clean else 1
+    return 0 if clean and report_written else 1  # the run is over; a lost report makes it exit 1
 
 
 if __name__ == "__main__":
