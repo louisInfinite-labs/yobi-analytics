@@ -1,5 +1,8 @@
 # F37 Stage A on the EXISTING API: deployment and rollback checklist
 
+> **2026-12-02:** the recommended Stage A is [a separate read-only function](f37-stage-a-readonly-function.md), which leaves this function and its role untouched. This checklist is the
+> fallback that replaces the shared function's code and keeps its shared, **not read-only** role (see [the security review](f37-security-review.md)).
+
 Public read route (decided 2026-11-28: every visitor, signed in or not). It replaces the 2026-11-27 sign-in-gated `POST` and the earlier standalone-API plan.
 The code is on the F37 branch, not deployed. Nothing here has been run against AWS, and each step needs approval. No new IAM role, policy, Lambda function, API,
 authorizer or integration. Run from the repository root in PowerShell 7. Stop at the first unexpected result and use **Rollback**.

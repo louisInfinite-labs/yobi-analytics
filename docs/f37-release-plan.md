@@ -1,4 +1,4 @@
-# F37 release plan (proposal; nothing here is deployed; last updated 2026-12-01)
+# F37 release plan (proposal; nothing here is deployed; last updated 2026-12-02)
 
 Each stage needs separate approval. The rule above all others: existing Production features must not regress. **F37 is not ready for Production**: the
 security and real-data checks below are open. Review results: [f37-security-review.md](f37-security-review.md). The 2026-12-01 fixes are on PR #176 after
@@ -15,7 +15,7 @@ Durable copies of the live packages, candidates and evidence are kept outside th
 | Production website | Hosting `da73b2a92d814483` (read 2026-11-30). F37 absent |
 | Test site | Hosting `ba349e0d76aa88a1`, F37 switched on, **synthetic data**; built before the 2026-12-01 fixes |
 | Production API and functions | nothing of F37 deployed |
-| IAM role policies | **not verified** |
+| IAM role policies | statements **inspected by the owner on 2026-12-02** (below); effective permissions **not verified**; the shared role is **not read-only** |
 
 ## Safe sequence from here
 
@@ -30,8 +30,8 @@ Nothing here is authorized by this document. Do one step at a time; a failed pas
 | 2 | Independent review of that head ([writer switch](f37-writer-switch.md), rollback, public route) | a reviewer who did not write it | findings resolved. The review must name the commit it covers | fix on the branch, CI again |
 | 3 | Merge PR #176 | owner | merged tree equals the CI-tested tree | revert on `develop`. Merging deploys nothing. From here **do not run `terraform apply` or package `src` for a deployment** without reading step 9 |
 | 4 | IAM verification (P1), including the writers', toggle and backfill operator permissions | account administrator | every row `allowed`; any broad grant accepted by the owner | stop; add no permission without approval |
-| 5 | Stage A: API code only, gate A | Production API approval | [checklist](f37-stage-a-checklist.md) steps 0 to 4 | checklist "Rollback" |
-| 6 | Add the route and its limit (public at once), gates B and C | Production API approval for the route | checklist steps 5 to 7 | checklist "Rollback" |
+| 5 | Stage A, gate A. **Recommended: a separate read-only function** ([plan](f37-stage-a-readonly-function.md), needs one administrator action); fallback: API code only on the shared function | Production API approval | the plan's steps 1 to 3, or [checklist](f37-stage-a-checklist.md) steps 0 to 4 | that document's "Rollback" |
+| 6 | Add the route and its limit (public at once), gates B and C | Production API approval for the route | the plan's steps 4 to 6, or checklist steps 5 to 7 | that document's "Rollback" |
 | 7 | Production API validation, automated | approval to read the real API | "Automated check" below: no problems | delete the route |
 | 8 | Real-data acceptance, uploads (R1 to R7) | owner | every row passes | delete the route |
 | 9 | Writer functions rebuilt from the merged head and deployed **with the switch off** | Production function approval, after step 4 | Stage B gates; no `actualStartAt` appears | that function's previous package |
@@ -88,7 +88,7 @@ re-read on 2026-11-30.
 |---|---|---|---|---|
 | P0 | Git: review and merge PR #176 ([git plan](f37-git-release-plan.md)) | review, then Git approval | CI green on the merged head | revert on `develop` |
 | P1 | IAM verification, read only | an account administrator | every row below is `allowed` | nothing changes |
-| P2 | Stage A: API code, then the route, with its rate limit ([checklist](f37-stage-a-checklist.md), steps 0 to 7 and 5a) | Production API approval | gates A, B and C | checklist "Rollback" |
+| P2 | Stage A: a separate read-only function, then the route with its rate limit ([plan](f37-stage-a-readonly-function.md)); fallback: [checklist](f37-stage-a-checklist.md), steps 0 to 7 and 5a | Production API approval (and the one administrator action for the role) | gates A, B and C | the document's "Rollback" |
 | P3 | Real-data acceptance, part 1 (uploads) | approval to read the real API | R1 to R7 below | delete the route |
 | P4 | Stage B: writers B0 to B3 | Production function approval, after P1 | the Stage B gates | the Stage B rollback targets |
 | P5 | Backfill ([plan](f37-backfill-plan.md)); optional, only after P4 | data write and YouTube quota approval | each step's pass column | `rollback_video_actual_start.py` |
@@ -103,7 +103,18 @@ new API candidate answered 1,051 On this day requests per data set exactly as th
 
 ## P1: IAM verification
 
-No permission is confirmed: an account administrator must check. All six functions use `yobi-analytics-lambda-role`.
+**Policy statements were inspected by the account owner on 2026-12-02; effective permissions are still unverified.** All six functions use `yobi-analytics-lambda-role`.
+
+| Policy (owner's inspection) | Found | Meaning |
+|---|---|---|
+| the history-storage policy | S3 actions on the history bucket and S3 and DynamoDB write permissions | the role can write; the exact action list was not passed on |
+| the topic-catalog policy | DynamoDB read operations on the topic catalog table | the topic filter works |
+| the Video Master policy, with the above | `GetItem`, `PutItem`, `UpdateItem` on Video Master present in the statements | the writers' needs are covered (not for Stage A) |
+| a multi-table DynamoDB policy | broad read, write and delete on several tables | not least privilege |
+| the role | not read-only | the public route is read-only only because of its code |
+
+Decision (2026-12-02): give the route its own role and function ([security review](f37-security-review.md), [plan](f37-stage-a-readonly-function.md)); the shared role and every
+permission current features use stay as they are. The table below is what the **shared** role needed for the shared-function alternative.
 
 | Used by | Action | Resource | Declared in `terraform/manual-iam` | Evidence from live behaviour |
 |---|---|---|---|---|
@@ -114,7 +125,7 @@ No permission is confirmed: an account administrator must check. All six functio
 | lifecycle (B3) | `dynamodb:UpdateItem` | `YobiVideoMaster` | not found | the live function already updates items |
 | existing writers | `dynamodb:BatchWriteItem` | `YobiVideoMaster` | not found | existing behaviour |
 
-An account administrator runs these (read only):
+Effective permissions can be checked with these (read only; the policy inspection itself is done, so they are needed only for the final proof):
 
 ```powershell
 $Account = aws sts get-caller-identity --query Account --output text
@@ -140,7 +151,7 @@ aws iam simulate-principal-policy --policy-source-arn $Role --action-names s3:Ge
 aws iam simulate-principal-policy --policy-source-arn $Role --action-names s3:ListBucket --resource-arns "arn:aws:s3:::yobi-analytics-history" --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output table
 ```
 
-Also read the policies themselves, to see whether anything grants more than expected (the role can write, so the route is read-only only because of its code):
+(Done by the owner at statement level on 2026-12-02: the role can write, so the route is read-only only because of its code.) To read the policies again:
 
 ```powershell
 aws iam list-role-policies --role-name yobi-analytics-lambda-role
@@ -169,6 +180,11 @@ approval.
 | API function | reserved concurrency 50, shared by every route | unchanged |
 | The app | | at most one On this day request per 300 ms per visitor, and about one a second while a date step is held down; a 429 is retried twice, then the view says the service is busy |
 | Cache | none | none: each request reads the ranking object (and the catalog for a topic filter) |
+
+With the separate function the route has its own 20 executions. **Assumption, not measured:** at 1 to 2 seconds per request (the existing API averaged about 0.6 s per hour; a cold
+start of the large package is slower) that serves roughly 10 to 20 requests per second, so the recommended route limit (5 per second, burst 10, global for all visitors) should make the
+stage answer 429 (retried by the app) before the function is exhausted. A function that runs out of concurrency probably reaches the client as a 5xx, which the app does not retry
+(unverified for HTTP APIs). The reservation comes out of the account's unreserved pool (949 on 2026-12-02; Lambda keeps at least 100 free): the plan stops if fewer than 120 remain.
 
 A client that ignores the app's pacing is limited only by the stage and route settings. After P2, watch the API's `Count`, `4xx`, `5xx` and `Latency` metrics
 and the function's `Throttles` and `ConcurrentExecutions`.

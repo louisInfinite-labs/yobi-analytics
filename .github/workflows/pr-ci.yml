@@ -207,6 +207,7 @@ jobs:
           tests/f37_validation/test_rollback_evidence_on_moto.py
           tests/f37_validation/test_file_safety_on_moto.py
           tests/f37_validation/test_frozen_clock.py
+          tests/f37_validation/test_readonly_role_on_moto.py
           tests/test_rolling_deploy_gate.py
           tests/f37_validation/test_writer_package_switch_off.py
           tests/f37_validation/test_actual_start_recovery.py

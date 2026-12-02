@@ -1,4 +1,4 @@
-# F37 code and security review (2026-11-30, fixes of 2026-12-01)
+# F37 code and security review (2026-11-30, fixes of 2026-12-01, IAM evidence of 2026-12-02)
 
 Scope: PR #176, head `292ad69`, against `develop` `3526165` (99 files), plus the fixes of 2026-12-01, committed to the same branch after that head. Nothing
 was merged or deployed.
@@ -52,7 +52,7 @@ F4 severity was raised after the closer look: the wrong date needed only one suc
 | # | Risk | Why it is open | How to settle it |
 |---|---|---|---|
 | N1 | The route is public, uncached, and shares the API function's concurrency and the account limit with every route. Each call reads stored ranking objects | Whether the stage throttle is one pool or per route is not confirmed; real object sizes and latency are unknown | Set the route limit (checklist 5a), then watch `Count`, `4xx`, `5xx`, `Latency`, `Throttles`, `ConcurrentExecutions` |
-| N2 | The shared role can write, so the route is read-only **only because of its code**. The role's policies are not verified | They need an administrator's read | Administrator checks below |
+| N2 | The shared role can write, so the route is read-only **only because of its code**. **Confirmed by the owner's policy inspection of 2026-12-02** (below); effective permissions are still unverified | Policy statements are not effective permissions | Isolate the route in its own read-only function ([plan](f37-stage-a-readonly-function.md)) |
 | N3 | With the switch on, unfinished or undated livestream rows are put one at a time with a condition instead of through the batch writer. Under the table's 100 write units per second cap this may exhaust retries; a failed shard fails the daily execution, which then builds **no rankings** that day | Simulated AWS has no capacity limit | After switching on, watch the first daily run for throttles and duration; switch off on any failure |
 | N4 | A throttled (429) or gateway error answer may lack CORS headers; the app then shows its network message and does not retry | API Gateway behaviour not observed | Acceptance check R6 |
 | N5 | The new conditional writes (`PutItem` by the history worker, the marked `UpdateItem` and the rollback's conditional removal) have never run live | Needs the permissions and a real run | Stage B and backfill pilot gates |
@@ -79,9 +79,49 @@ Read only on 2026-11-30, not re-read since: no On this day route existed, and th
 expects. Function code hashes and settings were **not** re-read then; checklist step 0 re-reads them before any deployment. IAM role policies were **not**
 read. Detailed readings are kept outside this public repository.
 
-## Checks an AWS administrator must perform
+## IAM evidence and the isolation decision (2026-12-02)
 
-**No IAM permission is verified.** Read only. Record the output; add no permission without the owner's approval.
+**Inspected** (by the account owner, at statement level; this review did not read these policies itself and does not repeat the inspection):
+
+| Policy | What the owner found | Consequence for F37 |
+|---|---|---|
+| the history-storage policy | S3 actions on the history bucket (the full action list was not passed on) and S3 and DynamoDB **write** permissions | the shared role can overwrite ranking results and manifests |
+| the topic-catalog policy | DynamoDB read operations (and others) on the topic catalog table | the topic filter's `Query` is allowed |
+| the Video Master policy | DynamoDB operations on the Video Master table | together with the history-storage policy, `GetItem`, `PutItem` and `UpdateItem` on Video Master are present in the statements: the writers' needs (not Stage A) are covered |
+| a multi-table DynamoDB policy | broad read, write and delete on several application tables | a defect in any code running as this role could change or delete application data |
+| the role as a whole | **not read-only** | confirmed |
+
+**Not established:** effective permissions (organization policies, boundaries, conditions, explicit denies were not part of the inspection); whether `s3:ListBucket` is among
+the S3 actions (live behaviour suggests it: on 2026-12-02 before the daily run `/videos/recent` fell back to the previous day instead of failing); that the public API is
+isolated. The repository's templates (`terraform/manual-iam`, **not** inspected live) also describe a read of the four runtime secrets, the admin key and the push private key
+among them, by the shared role; whether the live role has it is unverified, and it is why isolation matters more than the write statements alone.
+
+**Is the shared role acceptable for F37?** Not as the target. It is tolerable only as an interim, because the existing function already serves 35 public routes (write routes
+included) with the same role, so one more read-only handler does not widen what a public caller can reach through that function, and a test fails on any AWS call that is not
+a read of a ranking object or the catalog. But that is a code guard, not a boundary: one defect in the new, anonymous, uncached handler would run with write and secret-read
+power, and a burst on it would use the 50 executions every other route shares.
+
+**Safer alternative, recommended:** [a separate function with its own read-only role](f37-stage-a-readonly-function.md) (`policy-api-public-read.json`: `s3:GetObject` on
+`video-ranking/*`, `s3:ListBucket`, `dynamodb:Query` on the catalog, own logs). Nothing existing is changed or removed: the shared role, the live API function and its
+code stay as they are. It needs one administrator action (create the role and allow the deployer to pass it). **Verified locally** (simulated AWS, `test_readonly_role_on_moto.py`,
+31 tests, also run once against a build of the release candidate's own code): the route answers 200 with those permissions alone; every call it makes is allowed by an independent
+evaluator of the policy text; writes, other S3 prefixes, other tables, scans and the secret store are refused with enforced IAM (S3) and by the evaluator (every ARN); the
+application's own write functions fail; importing the handler and refusing a bad request make no AWS call; and deliberately altered versions of the policy are caught (by the
+author, and 15 by the AI reviewer; the `s3:ListBucket` statement only by the text and evaluator tests, because the emulator cannot show "not found" versus "denied").
+**Not verified:** real IAM, real API Gateway behaviour, `s3:ListBucket` and the topic-catalog `Query` in effect (a denied query still answers 200), the new invoke permission's source
+pattern, how a route limit replaces existing stage settings, and what a throttled function looks like to the app. The plan covers these with a direct invoke before the daily run and a
+log check.
+
+## Remaining administrator actions
+
+Add no permission without the owner's approval; nothing here repeats the policy inspection.
+
+1. Create the read-only role and let the deployer pass it ([the plan](f37-stage-a-readonly-function.md), step 0). Without it only the shared-function Stage A remains.
+2. Confirm the deploying user's write permissions listed there (they cannot be read by the CLI user, and a simulation was denied).
+3. Before the writers: `dynamodb:UpdateItem` and `GetItem` on `YobiVideoMaster` for the writers and the backfill operator (statements found; effective permission unverified).
+4. Check for organization or account controls that a policy simulation does not cover.
+
+Earlier checklist, for the shared role (kept for the record):
 
 1. Run the `simulate-principal-policy` commands in [the release plan](f37-release-plan.md) (P1). Expected: `allowed` for every row.
 2. Run `list-role-policies`, `list-attached-role-policies` and `get-role-policy` for each name. Record every `Allow` on `dynamodb:*`, `s3:*`, `lambda:*`,
