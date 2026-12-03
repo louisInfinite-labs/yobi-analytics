@@ -180,14 +180,27 @@ Allowed differences from `before`: `routes.json` (exactly the one added route), 
 function's hash and `LastModified` must not change.** The other six hashes, schedules, CORS and the 35 existing routes are identical. Errors and Throttles of every existing function
 are not above `before`. After the next 18:00 JST run the `reportDate` of `/videos/recent` advances.
 
-## Rollback (order matters; safe to run again after a partial rollback)
+## Rollback (order matters)
 
 In a new session first run the Variables block again (the commands need `$Api`, `$New` and `$Route`).
 
+Before deleting anything the block checks the route: it stops if no route, more than one route or a route with an unexpected target matches. Running it again after the route
+was deleted therefore does **not** resume the rollback. Recovering from a partial rollback needs a manual continuation that is reviewed separately, based on the AWS resources that
+actually remain. Continuing the deletions by hand is not automatically safe, and this plan does not authorize it.
+
 ```powershell
+# Look the route up first (read only; nothing is deleted until these checks pass). Use the complete JSON and filter here: the API has 35 routes in two pages, and
+# `--query` with `--output text` runs once per page ("None" for a page without the route), which would give an invalid or multiple route id.
+$Matching = @((aws apigatewayv2 get-routes --api-id $Api --output json | ConvertFrom-Json).Items | Where-Object { $_.RouteKey -ceq $Route })
+$RouteId = $null
+if ($Matching.Count -gt 1) { throw "Stop: $($Matching.Count) routes have the key '$Route'. Nothing was deleted; report it." }
+elseif ($Matching.Count -eq 1) {
+  $RouteId = "$($Matching[0].RouteId)"; $TargetId = "$($Matching[0].Target)" -replace '^integrations/', ''
+  $TargetUri = aws apigatewayv2 get-integration --api-id $Api --integration-id $TargetId --query IntegrationUri --output text
+  if (-not $RouteId -or "$TargetUri" -notlike "*:function:$New") { throw "Stop: the route's target is '$TargetUri', not the new function. Nothing was deleted; report it." }
+} else { throw "Stop: no route has the key '$Route'. Nothing was deleted. Report it; any continuation needs a separate review of the AWS resources that actually remain." }
 try { aws apigatewayv2 delete-route-settings --api-id $Api --stage-name '$default' --route-key $Route } catch { "no route setting removed: $_" }
-$RouteId = aws apigatewayv2 get-routes --api-id $Api --query "Items[?RouteKey=='$Route'].RouteId | [0]" --output text
-if ($RouteId -and $RouteId -ne 'None') { aws apigatewayv2 delete-route --api-id $Api --route-id $RouteId }       # the path answers 404 again
+if ($RouteId) { aws apigatewayv2 delete-route --api-id $Api --route-id $RouteId }       # the path answers 404 again
 # Only an integration whose target is the NEW function is deleted, found by its target, never by a remembered id (the shared integration points at yobi-analytics-api).
 $Found = aws apigatewayv2 get-integrations --api-id $Api --query "Items[?IntegrationUri && ends_with(IntegrationUri,':function:$New')].IntegrationId" --output text
 foreach ($Id in ($Found -split '\s+' | Where-Object { $_ })) { aws apigatewayv2 delete-integration --api-id $Api --integration-id $Id }
