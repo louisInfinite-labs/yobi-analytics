@@ -1,7 +1,8 @@
 # F37 Stage A on a SEPARATE read-only function: deployment and rollback plan (proposal, 2026-12-02)
 
 Recommended alternative to [the Stage A checklist](f37-stage-a-checklist.md), which updates the **existing** API function and keeps its shared role. Nothing here has been run
-against AWS. Every step needs approval. Run from the repository root in PowerShell 7. Stop at the first unexpected result and use **Rollback**.
+against AWS. Every step needs approval. Run from the repository root in PowerShell 7. Stop at the first unexpected result. Before the route exists, use **Pre-route cleanup**;
+once it exists, use **Rollback**. Both need their own approval.
 
 ## Why a separate function
 
@@ -101,13 +102,27 @@ function Save-New([string]$Label) {
 
 ## 2. Build the candidate (local) and upload
 
-Build from the merged head on the saved live package (the builder refuses any other base). Expected for head `fc897a2`: candidate `3obHNcm1UYkcPO8ji36ndPUT5Ab3sasWqGi6csI99EE=`,
-live base `pL09…` (6,074 entries), only `api/api_handler.py` and `api/read_api.py` edited by insertion, `added: []`. A later head gives another hash: record it.
+**This candidate comes from an unmerged branch.** Pull request #176 is a Draft and is **not merged**: the package is built from `feat/f37_actual_start_on_this_day`, not from a
+merged release. **Uploading or deploying it needs the owner's explicit approval to use an artifact built from that unmerged branch**; approval of a later step does not imply it,
+and it does not merge the pull request. Without that approval, stop here. (The alternative, merging first and building from the merged head, needs its own merge authorization
+and a new comparison of the hash.)
+
+Provenance, checked read only on 2026-12-03 against the package built on 2026-12-02 (nothing was rebuilt or uploaded for the check):
+
+| Item | Value |
+|---|---|
+| Candidate | `3obHNcm1UYkcPO8ji36ndPUT5Ab3sasWqGi6csI99EE=`, 77,230,106 bytes, 6,074 entries |
+| Base | the live package `pL09eMM8LKAeCR8FQplB6EGBHt9RGX5KV55VK+lNsIA=`; only `api/api_handler.py` and `api/read_api.py` edited by insertion, `added: []`, 6,072 entries unchanged (build summary) |
+| Source commit | built from `fc897a2`. The build summary records no commit, so this was confirmed by content: the packaged handler equals `src/api/api_handler.py`, and the inserted read block is the one in `src/api/read_api.py`, at both `fc897a2` and `3b25c98` |
+| Later commits | `src/` and `scripts/deploy/` are identical at `fc897a2` and `3b25c98`. If either changes afterwards, this record no longer applies: stop and compare again |
+
+The builder refuses any other base. A rebuild must give the same hash; the block below stops if it does not.
 
 ```powershell
 python scripts\deploy\build_f37_api_candidate.py "<saved live api.zip>" "$Work\build"
 $CandidateSha = (Get-Content "$Work\build\summary.json" -Raw | ConvertFrom-Json).candidate.sha256
-(Get-Sha "$Work\build\api-f37-candidate.zip") -eq $CandidateSha                                  # True
+$ExpectedSha = '3obHNcm1UYkcPO8ji36ndPUT5Ab3sasWqGi6csI99EE='
+if ($CandidateSha -cne $ExpectedSha -or (Get-Sha "$Work\build\api-f37-candidate.zip") -cne $ExpectedSha) { throw "Stop: the built package is not the recorded candidate." }
 aws s3api put-object --bucket $Bucket --key $CandidateKey --body "$Work\build\api-f37-candidate.zip" --checksum-algorithm SHA256 --query ChecksumSHA256 --output text   # equals $CandidateSha
 ```
 
@@ -135,7 +150,7 @@ foreach ($name in 'direct', 'direct-topic') {
 }
 ```
 
-Expected `200` for both (or `503` `RANKING_NOT_READY` if no result exists yet). **Stop and roll back** on `500`: read the new function's log for `AccessDenied` (a permission of the new policy is
+Expected `200` for both (or `503` `RANKING_NOT_READY` if no result exists yet). **Stop** on `500` (no route exists yet, so this is **Pre-route cleanup**): read the new function's log for `AccessDenied` (a permission of the new policy is
 missing or not in effect; the existing API is unaffected) and report it; add nothing. Also search the log for the text `topic catalog could not be read`
 (`aws logs filter-log-events --log-group-name /aws/lambda/yobi-analytics-api-public-read --filter-pattern '"topic catalog could not be read"'`, or the console): any hit means
 `dynamodb:Query` is not in effect although the answer was 200.
@@ -151,6 +166,9 @@ $RouteId = aws apigatewayv2 create-route --api-id $Api --route-key $Route --targ
 
 The permission names the one route, not `/*/*`. If the first request returns `500` and the new function's log shows no invocation, the permission's source pattern is the
 first suspect (it was never exercised on real AWS): report it; the route is removed by Rollback.
+
+If `add-permission`, `create-integration` or `create-route` fails, stop. If the route does not exist, a permission or an integration may be left behind: see **Pre-route cleanup**.
+If it does exist, use **Rollback**.
 
 Recommended with the route (needs approval): a route limit well below what the function can serve. **Assumption, not measured:** at 1 to 2 seconds per request (the existing API's
 hourly average was about 0.6 s, a cold start of this large package takes longer) 20 concurrent executions serve roughly 10 to 20 requests per second. A limit of 5 per second, burst 10,
@@ -179,6 +197,63 @@ Allowed differences from `before`: `routes.json` (exactly the one added route), 
 `account.json` (`UnreservedConcurrentExecutions` lower by exactly 20), the public-answer line of the new route (404 to 200 or 503), and the new function's own files. **The shared
 function's hash and `LastModified` must not change.** The other six hashes, schedules, CORS and the 35 existing routes are identical. Errors and Throttles of every existing function
 are not above `before`. After the next 18:00 JST run the `reportDate` of `/videos/recent` advances.
+
+## Pre-route cleanup (a failure before the route exists)
+
+Only for a failure in step 3 or step 4 while the route was never created (a failed Gate A, or step 4 stopping part way). Once the route exists, including a failed Gate B, use
+**Rollback** instead. **Running this needs the owner's separate authorization**; a stopped release does not authorize it.
+
+| Failed after | What may exist |
+|---|---|
+| step 2 | the uploaded object only: nothing to clean up, it remains |
+| step 3 | the new function, with 20 reserved executions or none; its log group, if it was invoked |
+| step 4, part way | the above, plus the invoke permission `apigateway-invoke-on-this-day` and possibly one integration whose target is the new function. Never a route or a route setting |
+
+Run the Variables block first. Every check comes before the first deletion, and any unexpected result stops with nothing deleted: another function identity (name, role,
+handler, code hash, environment) or reservation; a changed shared function; the route existing; a route not on the shared integration; a missing, extra or unexpected
+integration; a stage setting for the route; a resource policy with anything but the one expected statement, or one that cannot be read. Only `$New`, and an integration whose
+target is exactly `$New`, are ever changed.
+
+```powershell
+function Stop-Cleanup([string]$Why) { throw "Stop: $Why Nothing was deleted; report it." }
+if (-not $Account -or -not $Api -or $Api -eq 'None') { Stop-Cleanup 'the Variables block has not been run.' }
+$ExpectedSha = '3obHNcm1UYkcPO8ji36ndPUT5Ab3sasWqGi6csI99EE='
+$NewArn = "arn:aws:lambda:ap-northeast-1:${Account}:function:$New"; $SharedArn = "arn:aws:lambda:ap-northeast-1:${Account}:function:$Fn"
+# The exact dedicated function (a missing function stops here too).
+$F = aws lambda get-function-configuration --function-name $New --output json | ConvertFrom-Json
+if ($F.FunctionArn -cne $NewArn -or $F.Role -cne $RoleArn -or $F.Handler -cne 'api.api_handler.lambda_handler' -or $F.CodeSha256 -cne $ExpectedSha -or $F.Environment.Variables) { Stop-Cleanup 'the function is not the one step 3 creates.' }
+$Reserved = (aws lambda get-function-concurrency --function-name $New --output json | ConvertFrom-Json).ReservedConcurrentExecutions
+if ($null -ne $Reserved -and $Reserved -notin 0, 20) { Stop-Cleanup "unexpected reserved concurrency $Reserved." }
+if ((aws lambda get-function-configuration --function-name $Fn --query CodeSha256 --output text) -cne $LiveSha) { Stop-Cleanup 'the shared function differs from its baseline.' }
+# No route (complete JSON, all pages), the shared integration intact, at most one integration of the new function, no route setting.
+$Routes = @((aws apigatewayv2 get-routes --api-id $Api --output json | ConvertFrom-Json).Items)
+$Integrations = @((aws apigatewayv2 get-integrations --api-id $Api --output json | ConvertFrom-Json).Items)
+$SharedInt = @($Integrations | Where-Object { $_.IntegrationUri -ceq $SharedArn }); $Mine = @($Integrations | Where-Object { "$($_.IntegrationUri)" -like "*$New*" })
+if (-not $Routes.Count -or @($Routes | Where-Object { $_.RouteKey -ceq $Route }).Count) { Stop-Cleanup 'the route exists (use Rollback), or no route was listed.' }
+if ($SharedInt.Count -ne 1 -or $Mine.Count -gt 1 -or $Integrations.Count -ne 1 + $Mine.Count -or @($Mine | Where-Object { $_.IntegrationUri -cne $NewArn }).Count) { Stop-Cleanup 'the integrations are not the expected ones.' }
+if (@($Routes | Where-Object { $_.Target -cne "integrations/$($SharedInt[0].IntegrationId)" }).Count) { Stop-Cleanup 'a route does not point at the shared integration.' }
+$Stage = aws apigatewayv2 get-stage --api-id $Api --stage-name '$default' --output json | ConvertFrom-Json
+if ($Stage.RouteSettings.PSObject.Properties.Name -ccontains $Route) { Stop-Cleanup 'the stage already has a setting for the route.' }
+# The new function's resource policy: none, or exactly the one statement of step 4.
+$Raw = & { $PSNativeCommandUseErrorActionPreference = $false; aws lambda get-policy --function-name $New --query Policy --output text 2>&1 }
+$Statements = @()
+if ($LASTEXITCODE -eq 0) { $Statements = @(("$Raw" | ConvertFrom-Json).Statement) } elseif ("$Raw" -notmatch 'ResourceNotFoundException') { Stop-Cleanup 'the resource policy could not be read.' }
+$SourceArn = "arn:aws:execute-api:ap-northeast-1:${Account}:${Api}/*/GET/creators/*/videos/on-this-day"
+if ($Statements.Count -gt 1 -or @($Statements | Where-Object { $_.Sid -cne 'apigateway-invoke-on-this-day' -or $_.Effect -cne 'Allow' -or $_.Principal.Service -cne 'apigateway.amazonaws.com' -or $_.Action -cne 'lambda:InvokeFunction' -or $_.Resource -cne $NewArn -or $_.Condition.ArnLike.'AWS:SourceArn' -cne $SourceArn }).Count) { Stop-Cleanup 'the resource policy holds something unexpected.' }
+# All checks passed. Delete in this order; a failing command stops the block.
+if ($Mine.Count) { aws apigatewayv2 delete-integration --api-id $Api --integration-id $Mine[0].IntegrationId }
+if ($Statements.Count) { aws lambda remove-permission --function-name $New --statement-id apigateway-invoke-on-this-day }
+aws lambda delete-function --function-name $New
+```
+
+**Reserved concurrency.** Deleting the function returns its 20 executions to the account's unreserved pool. Until then they stay reserved even though nothing can reach the
+function through the API. If deletion is not permitted, `aws lambda put-function-concurrency --function-name $New --reserved-concurrent-executions 0` on **this** function
+(never on `yobi-analytics-api`) releases the reservation and blocks every invocation; it needs the same authorization.
+
+Afterwards run `Save-State after-cleanup` (in a new session define it from the checklist's Capture block **without** its last line, `Save-State before`, which would overwrite the
+baseline) and compare with `before`: the shared function, the 35 routes, the one integration, the stage and `UnreservedConcurrentExecutions` must be as they were.
+The role, the uploaded object and any log group remain. If the block stops after a deletion, or is run again after one, continuing needs a separately reviewed manual
+step based on the resources that actually remain; nothing here authorizes it.
 
 ## Rollback (order matters)
 
