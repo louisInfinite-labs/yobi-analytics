@@ -28,8 +28,9 @@ On this day dates a livestream only by its real start (`actualStartAt`). The bac
    packages that are live today. The history worker must also be **storing starts** (its [writer switch](f37-writer-switch.md) on):
    otherwise its batched write can replace a start the backfill writes between the worker's read and its write.
 2. **Permissions** of the identity that runs it (not verified): on `YobiVideoMaster` `Scan` (also needed by the rollback's `--verify`), `Query` (and its
-   `creatorId-index`), `UpdateItem`, and `GetItem` for the rollback; read and write of the tracking manifest objects in the history bucket; read of the YouTube
-   key parameter. Add nothing
+   `creatorId-index`), `UpdateItem`, and `GetItem` (the backfill reads each start again as it mirrors it; the rollback reads before and after); read and
+   write of the tracking manifest objects in the history bucket; read of the YouTube key parameter. The rollback also needs, on the history bucket,
+   `ListBucket`, and read and write of `video-ranking/*`, and `GetItem` on `YobiHistoryExecutionLock`; without them it ends `PARTIAL`. Add nothing
    without approval.
 3. **YouTube quota** for the day: one unit per request of up to 50 videos. The script does not read the collector's quota ledger, so bound each run with
    `--max-batches` and check the day's remaining quota first.
@@ -64,7 +65,8 @@ $Files = @('--checkpoint', "$Run\checkpoint.json", '--ledger', "$Run\ledger.json
 | 4. Pilot check | wait for the next 18:00 JST pipeline, then read On this day for a date the pilot filled | none | streams appear on their start date; other views unchanged |
 | 5. Batches | `--organization vspo --execute --yes --writers-deployed --max-batches 200`, repeat until `eligible` is 0 | paced | each run `COMPLETE` or `PARTIAL` for a known, fixed reason |
 
-A rerun is safe: it first mirrors any stored start the manifest lacks, then plans only what still has none. A failed write is counted, keeps its video
+A rerun is safe: it first mirrors any stored start the manifest lacks, taking each value from Video Master as it is at that moment (so a start removed
+meanwhile is not mirrored; one that cannot be read stays pending, `manifestUnverified`, and the run is `PARTIAL`), then plans only what still has none. A failed write is counted, keeps its video
 eligible and does not lose the others. Five consecutive batches that cannot be written stop the run.
 
 ## Rollback
@@ -109,7 +111,19 @@ Then add `--execute --yes` instead of `--reconcile`. Run it while no backfill is
 
 Video Master decides about the manifest. A manifest copy with this ledger's run id, where Video Master holds the same value **without** an id (for example the
 completion lifecycle confirmed it), keeps its date and loses only the stale id (`manifestRunIdsDropped`). Video Master is read again as each manifest copy is
-written; if such a confirmation appears (or disappears) during the run, the copy keeps its date, the run ends `PARTIAL`, and the next run decides afresh.
+written; if such a confirmation appears (or disappears) during the run, the copy keeps its date, the run ends `PARTIAL`, and the next run decides afresh. A
+run stopped before it could put a confirmed date back restores it when run again (`manifestDatesRestored`).
+
+**Concurrent writers.** Every shard the rollback removes from is written after the removals, even when none of its entries changes, and every shard write
+gets a new version. The history worker, the backfill's mirror and the collector's full rebuild read the shard version, then Video Master, and write only
+while that version holds, so a copy read before a removal is either judged by the rollback's write or rejected and rebuilt. Video Master is then read once
+more. An entry is recorded as rolled back only when all of this succeeded; a missing manifest shard stops its videos before anything is removed. This holds
+only for writer packages built from this code: older ones write the manifest without these checks.
+
+**What users are served.** On this day reads the published ranking results of the last three report dates. `--execute` removes the rolled-back dates from
+them (`publishedRowsCorrected`), then requires that no daily pipeline run holds the execution lock for those dates, then reads them again. If a run is in
+progress or any of this cannot be read or written, it ends `PARTIAL`: run it again after the pipeline finishes. `--verify` makes the same checks without
+writing. A response requested for an explicit older report date stays as published.
 
 **Resolving ambiguous values.** Check each listed video. For those that stay, write a JSON list of `{"videoId", "actualStartAt"}` (the entries of
 `unprovenVideos` in the report that you reviewed) and record it. This writes only the ledger; it deletes nothing. It is refused unless every listed value is
@@ -121,8 +135,8 @@ python scripts\backfill\rollback_video_actual_start.py --ledger "$Run\ledger.jso
 
 If an ambiguous value must not stay, this tool will not remove it: that is a separate, manual decision.
 
-**A rollback is not finished when `--execute` reports `COMPLETE`.** A history writer that read an item before its removal can put the value back, with
-either switch setting. Required: after the next daily pipeline run the command with `--verify` (read only). Only `VERIFIED` (exit 0) finishes the rollback,
+**A rollback is not finished when `--execute` reports `COMPLETE`.** The current writers cannot put a removed value back, but a writer function older than
+the guarded put still can, with a whole item it read before the removal. Required: after the next daily pipeline run the command with `--verify` (read only). Only `VERIFIED` (exit 0) finishes the rollback,
 and it is given only when the file is a valid ledger of this bucket and table, its last line is complete, every entry has a recorded rollback or acceptance,
 nothing of the ledger is still stored, nothing is ambiguous and the scan below finds nothing the file does not account for. On `NOT VERIFIED` it prints
 why. Verify **every ledger** that was used (the pilot's and each batch run's): one `--verify` covers one ledger.
@@ -166,11 +180,11 @@ size below about five minutes) and all 16 manifest shards, looking for starts th
     against a writer function, a person editing the file, or another computer working on a copy; use one ledger per run folder and keep it there.
     Two names of one file (a link, another spelling) share the lock; two hard links to one file do not, and neither do two spellings that differ only
     in case on a case-insensitive file system other than Windows.
-- `PARTIAL` (exit 1): a read, removal or manifest patch failed. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
+- `PARTIAL` (exit 1): a read, removal, manifest write or published-result step failed, or the daily pipeline was running. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
   stopped run is finished and a repeated one changes nothing.
 - A line cut off by a stopped process is ignored and repaired by `--execute`; until then `--verify` refuses. Any other damaged line stops the tool before it
   reads or writes data.
-- Ranking results change at the next daily reducer run. A switched-on writer may observe a removed start again: switch the writers off first if the field must
+- A switched-on writer may observe a removed start again: switch the writers off first if the field must
   stay absent (such a value is ambiguous and stays).
 - Last resort: point-in-time recovery of `YobiVideoMaster` into a new table, and the versioned manifest objects.
 

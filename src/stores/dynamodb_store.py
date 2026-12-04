@@ -298,9 +298,9 @@ def scan_video_classification_items() -> list[dict[str, Any]]:
     return items
 
 
-def scan_video_actual_start_items() -> list[dict[str, Any]]:
+def scan_video_actual_start_items(*, consistent: bool = False) -> list[dict[str, Any]]:
     """Scan Video Master for each item's videoId/creatorId/contentType/liveStatus/actualStartAt (and its backfill run id) only: the F37 backfill's
-    planning scan, not a request path."""
+    planning scan and the manifest rebuild's check, not a request path. `consistent` asks for a strongly consistent scan."""
     table = _resource().Table(VIDEO_MASTER_TABLE)
     scan_kwargs = {
         "ProjectionExpression": "#videoId, #creatorId, #contentType, #liveStatus, #actualStartAt, #run",
@@ -312,6 +312,7 @@ def scan_video_actual_start_items() -> list[dict[str, Any]]:
             "#actualStartAt": "actualStartAt",
             "#run": ACTUAL_START_BACKFILL_RUN_ATTR,
         },
+        "ConsistentRead": consistent,
     }
     items: list[dict[str, Any]] = []
     try:
@@ -323,6 +324,14 @@ def scan_video_actual_start_items() -> list[dict[str, Any]]:
     except ClientError as exc:
         raise VideoMasterError(f"Failed to scan {VIDEO_MASTER_TABLE}: {exc}") from exc
     return items
+
+
+def read_current_starts() -> dict[str, tuple[str | None, str | None]]:
+    """videoId -> (actualStartAt, backfill run id) as Video Master holds them now (strongly consistent scan), for a full manifest rebuild."""
+    return {
+        item["videoId"]: (item.get("actualStartAt"), item.get(ACTUAL_START_BACKFILL_RUN_ATTR))
+        for item in scan_video_actual_start_items(consistent=True)
+    }
 
 
 # DynamoDB's own per-call cap for BatchGetItem's Keys list.

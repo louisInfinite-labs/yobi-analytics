@@ -584,13 +584,15 @@ def test_a_value_restored_after_the_rollback_is_caught_by_verify(world, tmp_path
 
 
 def test_a_manifest_copy_restored_after_the_rollback_is_caught_and_cleared(world, tmp_path):
-    """A late full manifest publish from an older Video Master read brings back only the manifest copy: --verify must refuse, --execute must clear it."""
+    """A collector package that predates the consistency protocol publishes an older Video Master read as it stands and brings back only the
+    manifest copy: --verify must refuse, --execute must clear it. The current collector refuses to do this (test_manifest_consistency_on_moto)."""
     _backfill(world, tmp_path)
     args = ["--ledger", str(tmp_path / "ledger.jsonl"), "--max-writes-per-second", "1000", "--max-reads-per-second", "1000"]
     stale = dynamodb_store.load_videos()  # read before the removal
+    as_listed = {video.video_id: (video.actual_start_at, video.actual_start_backfill_run) for video in stale}
 
     assert rollback.main([*args, "--execute", "--yes"]) == 0
-    publish_tracking_manifest(stale, S3TrackingManifestStore(BUCKET, s3_client=world))
+    publish_tracking_manifest(stale, S3TrackingManifestStore(BUCKET, s3_client=world), current_starts=lambda: as_listed)
 
     assert _items()[IDS[0]].get("actualStartAt") is None and _manifest(world)[IDS[0]] == START
     assert rollback.main([*args, "--verify"]) == 1

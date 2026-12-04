@@ -42,10 +42,13 @@ from collection.youtube_client import QuotaExhaustedError, YouTubeAPIError, buil
 # see test_successful_collection_does_not_rewrite_video_master_scheduler_state.
 if os.environ.get("YOBI_STORAGE_BACKEND") == "dynamodb":
     from stores.dynamodb_store import load_videos, save_daily_collection, save_run_summary, upsert_videos
+    from stores.dynamodb_store import read_current_starts as _current_starts
     from stores.notification_events_store import NotificationEventsStoreError, record_new_video_events
 else:
     from stores.snapshot_store import save_daily_collection, save_run_summary
     from tracking.video_master import load_videos, upsert_videos
+
+    _current_starts = None  # no backfill writes to the local JSON catalog, so a rebuild has no stored start to re-check
 
     class NotificationEventsStoreError(Exception):
         """Placeholder so main.py's except clause is valid locally; never raised (see below)."""
@@ -595,6 +598,8 @@ def _publish_manifest_if_configured(videos: list[Video]) -> None:
         publish_tracking_manifest(
             list(current.values()),
             S3TrackingManifestStore(bucket_name),
+            # F37: this listing can be minutes old; starts are re-read from Video Master as the shards are written.
+            **({} if _current_starts is None else {"current_starts": _current_starts}),
         )
     except Exception as exc:
         print(f"Warning: failed to publish tracking manifest ({type(exc).__name__}): {exc}")

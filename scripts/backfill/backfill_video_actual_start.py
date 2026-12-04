@@ -671,49 +671,95 @@ def _skip_bucket(reason: str) -> str:
     return "unparseable"
 
 
-def _mirror_to_manifest(manifest_store: Any, shard: int, starts: dict[str, tuple[str, str | None]], patch: Callable[..., Any]) -> None:
-    """Set the start, with the run id that proves who wrote it (None when no backfill did), on this shard's entries that have none yet (never
-    overwriting one). `starts`: videoId -> (start, run id)."""
+def _paced(read: Callable[[str], tuple[str | None, str | None]], pacer: "Pacer") -> Callable[[str], tuple[str | None, str | None]]:
+    """`read`, held to the pacer's rate."""
+
+    def _read(video_id: str) -> tuple[str | None, str | None]:
+        """Wait for a slot, then read."""
+        pacer.wait()
+        return read(video_id)
+
+    return _read
+
+
+def read_current_start(video_id: str) -> tuple[str | None, str | None]:
+    """(actualStartAt, backfill run id) Video Master holds for the video now, strongly consistent; both None when it holds none."""
+    from stores import dynamodb_store
+
+    video = dynamodb_store.get_video_consistent(video_id)
+    return (None, None) if video is None else (video.actual_start_at, video.actual_start_backfill_run)
+
+
+def _mirror_to_manifest(
+    manifest_store: Any, shard: int, wanted: Any, patch: Callable[..., Any], read_start_now: Callable[[str], tuple[str | None, str | None]]
+) -> tuple[set[str], set[str]]:
+    """Give this shard's entries that lack a start the one Video Master holds, with the run id stored beside it (never overwriting a manifest start), for
+    the videos in `wanted`.
+
+    What the checkpoint or the planning scan remembers can be out of date (a rollback or the completion lifecycle can have changed it), so each value is
+    read from Video Master while the patch is applied: after the shard's version was read, so a rollback that removes it afterwards also moves that
+    version and this write is rejected and rebuilt. Returns (videoIds filled, videoIds Video Master could not be read for)."""
+    filled: set[str] = set()
+    unread: set[str] = set()
 
     def _apply(entries: list[ManifestEntry]) -> list[ManifestEntry]:
-        """The shard's entries with the given starts filled in where missing."""
-        return [
-            replace(entry, actual_start_at=starts[entry.video_id][0], actual_start_backfill_run=starts[entry.video_id][1])
-            if entry.video_id in starts and entry.actual_start_at is None
-            else entry
-            for entry in entries
-        ]
+        """The shard's entries with the missing starts filled in from Video Master as it is now."""
+        filled.clear()
+        unread.clear()
+        result = []
+        for entry in entries:
+            if entry.video_id in wanted and entry.actual_start_at is None:
+                try:
+                    start, run = read_start_now(entry.video_id)
+                except Exception as exc:  # noqa: BLE001 - nothing is written for a value that cannot be confirmed
+                    print(f"{entry.video_id}: Video Master could not be read ({type(exc).__name__}); its start was not mirrored", file=sys.stderr)
+                    unread.add(entry.video_id)
+                else:
+                    if start is not None:
+                        entry = replace(entry, actual_start_at=start, actual_start_backfill_run=run)
+                        filled.add(entry.video_id)
+            result.append(entry)
+        return result
 
     patch(manifest_store, shard, _apply)
+    return filled, unread
 
 
-def _reconcile_manifest(manifest_store: Any, rows: list[CatalogRow], patch: Callable[..., Any], summary: dict[str, Any]) -> None:
+def _reconcile_manifest(
+    manifest_store: Any, rows: list[CatalogRow], patch: Callable[..., Any], summary: dict[str, Any],
+    read_start_now: Callable[[str], tuple[str | None, str | None]],
+) -> None:
     """Mirror every start Video Master already holds that its manifest entry lacks; a shard with nothing missing is not rewritten.
     Skipped for a store that cannot be read (the in-memory test fakes)."""
     read = getattr(manifest_store, "read_shard_for_patch", None)
     if read is None:
         return
-    by_shard: dict[int, dict[str, tuple[str, str | None]]] = {}
+    by_shard: dict[int, set[str]] = {}
     for row in rows:
         if row.content_type == "live" and row.actual_start_at:
-            by_shard.setdefault(shard_for_video(row.video_id), {})[row.video_id] = (row.actual_start_at, row.backfill_run)
+            by_shard.setdefault(shard_for_video(row.video_id), set()).add(row.video_id)
     for shard, stored in sorted(by_shard.items()):
         entries, _ = read(shard)
-        missing = {entry.video_id: stored[entry.video_id] for entry in entries if entry.video_id in stored and entry.actual_start_at is None}
+        missing = {entry.video_id for entry in entries if entry.video_id in stored and entry.actual_start_at is None}
         if missing:
-            _mirror_to_manifest(manifest_store, shard, missing, patch)
-            summary["manifestReconciled"] += len(missing)
+            filled, unread = _mirror_to_manifest(manifest_store, shard, missing, patch, read_start_now)
+            summary["manifestReconciled"] += len(filled)
+            summary["manifestUnverified"] += len(unread)
             summary["manifestShardsPatched"] += 1
 
 
-def _flush_pending(manifest_store: Any, checkpoint: Checkpoint, patch: Callable[..., Any], summary: dict[str, Any]) -> None:
-    """Mirror every checkpointed-but-unmirrored start to its manifest shard, clearing each shard's entries once patched."""
-    by_shard: dict[int, dict[str, tuple[str, str | None]]] = {}
-    for video_id, start in checkpoint.manifest_pending.items():
-        by_shard.setdefault(shard_for_video(video_id), {})[video_id] = (start, checkpoint.manifest_pending_runs.get(video_id))
-    for shard, starts in sorted(by_shard.items()):
-        _mirror_to_manifest(manifest_store, shard, starts, patch)
-        for video_id in starts:
+def _flush_pending(
+    manifest_store: Any, checkpoint: Checkpoint, patch: Callable[..., Any], summary: dict[str, Any],
+    read_start_now: Callable[[str], tuple[str | None, str | None]],
+) -> None:
+    """Mirror every checkpointed-but-unmirrored start to its manifest shard, clearing each shard's entries once patched. A start Video Master could not be
+    read for stays pending."""
+    by_shard: dict[int, set[str]] = {}
+    for video_id in checkpoint.manifest_pending:
+        by_shard.setdefault(shard_for_video(video_id), set()).add(video_id)
+    for shard, pending in sorted(by_shard.items()):
+        _filled, unread = _mirror_to_manifest(manifest_store, shard, pending, patch, read_start_now)
+        for video_id in pending - unread:
             checkpoint.manifest_pending.pop(video_id, None)
             checkpoint.manifest_pending_runs.pop(video_id, None)
         checkpoint.save()
@@ -739,6 +785,7 @@ def run_backfill(
     ledger: Ledger | None = None,
     now: datetime | None = None,
     run_id: str | None = None,
+    read_start_now: Callable[[str], tuple[str | None, str | None]] = read_current_start,
 ) -> dict[str, Any]:
     """Plan, and (execute=True) run, the backfill. A dry run touches nothing external; every collaborator is injected for tests.
 
@@ -765,7 +812,7 @@ def run_backfill(
     summary.update(
         youtubeRequests=0, videosReturned=0, startsWritten=0, masterRejected=0, settledUnavailable=0, settledNoStart=0,
         settledNotCompletedLivestream=0, apiFailed=0, unparseable=0, manifestShardsPatched=0, batchesDeferred=0, abortedReason=None,
-        settledImplausibleStart=0, writeFailed=0, manifestReconciled=0,
+        settledImplausibleStart=0, writeFailed=0, manifestReconciled=0, manifestUnverified=0,
     )
     run_id = run_id or uuid.uuid4().hex
     if probe_only:
@@ -774,8 +821,8 @@ def run_backfill(
         summary["runId"] = run_id
         if ledger is not None:  # before any write: a file that is not this data's ledger stops the run here
             ledger.start_run(run_id, *_ledger_target(manifest_store))
-        _flush_pending(manifest_store, checkpoint, patch, summary)
-        _reconcile_manifest(manifest_store, rows, patch, summary)
+        _flush_pending(manifest_store, checkpoint, patch, summary, read_start_now)
+        _reconcile_manifest(manifest_store, rows, patch, summary, read_start_now)
     moment = now or datetime.now(timezone.utc)
 
     def write_one(item: tuple[str, str]) -> str:
@@ -877,9 +924,11 @@ def run_backfill(
             break
         # One manifest patch per shard, after all of its batches.
         if not probe_only:
-            _flush_pending(manifest_store, checkpoint, patch, summary)
+            _flush_pending(manifest_store, checkpoint, patch, summary, read_start_now)
     if not probe_only:
-        _flush_pending(manifest_store, checkpoint, patch, summary)
+        _flush_pending(manifest_store, checkpoint, patch, summary, read_start_now)
+    if not probe_only:
+        summary["manifestUnverified"] += len(checkpoint.manifest_pending)
     summary["status"] = _final_status(summary)
     return summary
 
@@ -896,7 +945,7 @@ def _final_status(summary: dict[str, Any]) -> str:
     """COMPLETE only when nothing was deferred, failed or aborted."""
     if summary.get("abortedReason") and summary.get("youtubeRequests", 0) == 0:
         return STATUS_FAILED
-    clean = not any(summary.get(key) for key in ("abortedReason", "batchesDeferred", "apiFailed", "unparseable", "writeFailed"))
+    clean = not any(summary.get(key) for key in ("abortedReason", "batchesDeferred", "apiFailed", "unparseable", "writeFailed", "manifestUnverified"))
     return STATUS_COMPLETE if clean else STATUS_PARTIAL
 
 
@@ -1027,6 +1076,7 @@ def _run(args: argparse.Namespace, bucket_name: str | None) -> int:
         write_start=write_start,
         write_pacer=Pacer(args.max_writes_per_second),
         ledger=Ledger(Path(args.ledger)) if args.execute else None,
+        read_start_now=_paced(read_current_start, Pacer(args.max_read_units_per_second)),
     )
     summary["minutesOfWritingAtThisPace"] = round(summary["masterWritesPlannedMax"] / args.max_writes_per_second / 60, 1)
     _print_summary(summary)

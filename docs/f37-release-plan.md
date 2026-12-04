@@ -36,7 +36,7 @@ Nothing here is authorized by this document. Do one step at a time; a failed pas
 | 8 | Real-data acceptance, uploads (R1 to R7) | owner | every row passes | delete the route |
 | 9 | Writer functions rebuilt from the merged head and deployed **with the switch off** | Production function approval, after step 4 | Stage B gates; no `actualStartAt` appears | that function's previous package |
 | 10 | Switch on: history worker, watch one daily pipeline; then lifecycle | Production function approval | gates; no throttles, no "kept changing" warnings | switch off: lifecycle first, then history worker |
-| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first; removes only values it can prove; finished only when `--verify` passes after the next daily pipeline) |
+| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first; removes only values it can prove, from storage and from the published results; run outside the daily pipeline; finished only when `--verify` passes after the next daily pipeline) |
 | 12 | Real-data acceptance, livestreams (R1 to R9) | owner | every row passes | as step 10 or 11 |
 | 13 | Production website with `VITE_ON_THIS_DAY_ENABLED=true` | Production Hosting approval; parity re-check first | site checks pass | Hosting rollback, or rebuild without the variable |
 
@@ -261,33 +261,33 @@ listed files replaced; `video_ranking.py` (reducer), `youtube_client.py` and `dy
 
 | Order | Function | Candidate | Files replaced | Behaviour as deployed (switch absent) | Rollback target |
 |---|---|---|---|---|---|
-| B0-1 | collector | `collector-b0` | video_master, tracking_manifest | as today; stored starts survive discovery | live package **only while no start exists** |
-| B0-2 | history-worker | `history-worker-b0` | video_master, tracking_manifest | as today; stored starts survive the daily run | live package **only while no start exists** |
+| B0-1 | collector | `collector-b0` | video_master, tracking_manifest, main, dynamodb_store | as today; stored starts survive discovery; a manual full rebuild re-reads starts and writes a shard only while it is unchanged | live package **only while no start exists** |
+| B0-2 | history-worker | `history-worker-b0` | video_master, tracking_manifest, history_worker, dynamodb_store | records no new start; stored starts survive the daily run; a row carrying a backfill run id takes the guarded put | live package **only while no start exists** |
 | B1 | ranking-reducer | `ranking-reducer-full` | video_master, tracking_manifest, ranking_reducer, video_ranking, video_ranking_result | ranking rows include a start when one exists | live package (safe: reads only) |
-| B2 | history-worker | `history-worker-full` | + history_worker, history_worker_handler, youtube_client, dynamodb_store | as today until switched on | `history-worker-b0` |
+| B2 | history-worker | `history-worker-full` | + history_worker_handler, youtube_client | as today until switched on | `history-worker-b0` |
 | B3 | livestream-lifecycle | `livestream-lifecycle-full` | video_master, tracking_manifest, dynamodb_store, livestream_lifecycle | as today until switched on | live package (safe: targeted updates only) |
 
 Not deployed: api, notification-dispatcher, emergency-stop, schedules, backfill. No new YouTube or Holodex request. The only environment change is the switch.
 Once it is on, normal observations add `actualStartAt` to existing records gradually (most within the 15-day rotation).
 
-Preconditions: `dynamodb:PutItem` on `YobiVideoMaster` confirmed for `yobi-analytics-lambda-role` before switching on; each live hash re-read and equal to the
-table above (otherwise rebuild the candidate); a version published for each function before its update; the zips uploaded to the artifacts bucket under a new
-rollback prefix.
+Preconditions: `dynamodb:PutItem` on `YobiVideoMaster` confirmed for `yobi-analytics-lambda-role` before switching on and before any backfill (both history
+worker candidates use it for a row carrying a backfill run id, whatever the switch says); each live hash re-read and equal to the table above (otherwise
+rebuild the candidate); a version published for each function before its update; the zips uploaded to the artifacts bucket under a new rollback prefix.
 
 Windows: history-worker and ranking-reducer outside 17:30-18:30 JST; collector between discovery windows; lifecycle any time, then watch two 5-minute cycles.
 One function per window.
 
-CodeSha256 of the local builds of 2026-12-01 from this source on the saved 2026-11-26 live packages.
+CodeSha256 of the local builds of 2026-12-04 from this source (the manifest write protocol included) on the saved 2026-11-26 live packages.
 **Rebuild from the merged head before any upload** and compare. Every earlier build is outdated: never upload one (`9QHW...`, `tFBT...`, `/asu...`,
-`FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest; `om6s...`, `e02b...` keep a run id on a time the history writer also holds).
+`FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest; `om6s...`, `e02b...` keep a run id on a time the history writer also holds; `xRaF...`, `NdJC...`, `YgKS...`, `B4yt...`, `pYIn...` lack the manifest write protocol).
 
 | Candidate | CodeSha256 |
 |---|---|
-| collector-b0 | `xRaFc5EmSySYLN35GHN4A95CuYYjm2eXBxmRL9f9mF4=` |
-| history-worker-b0 | `NdJCmfzKQ5hksCZbnqE8DOBsCKgmkJbfm6zTa7q/95c=` |
-| ranking-reducer-full | `YgKSIgQQrf+7FXmlBxFElbJ63Q1Ywf6ouxyczhPSfeM=` |
-| history-worker-full | `B4ytsR8oMsP6Ei/wSyMUsCk7q/FjbKgZfu9i1iIj5tQ=` |
-| livestream-lifecycle-full | `pYIntF6+rKwijKDNmRHkJ7CrqlQ/T+FNhuDw47VsA5I=` |
+| collector-b0 | `nMmyUa09lQBTFa+hd0aOLqw/EC6u5X7/cW+eRgRECac=` |
+| history-worker-b0 | `3wBys6LFQOh3/t6wThBgkoKV61DK72PGzm07P7sot18=` |
+| ranking-reducer-full | `KFhKr/NAC35YV2RhkkbWmzTWFKNvDV/DMLq+yV0Uqek=` |
+| history-worker-full | `7SzyxPMrTDFg4WbNQDISPEnBDgYOYMK91ZILQnaXsqE=` |
+| livestream-lifecycle-full | `SKgJ/mZoRjIuo19JHS10r6ZnH8D3uC9ZoURRxAE4uLg=` |
 
 The Stage B builder script is kept outside the repository.
 
@@ -318,9 +318,13 @@ Gate after each step (stop and roll back that function on any failure):
 
 - Once any start exists (writers switched on, or a backfill), **never** return history-worker or collector to the current live packages: measured offline on the live code, the history worker erased 58/58 stored
   starts from Video Master and the manifest. A collector discovery erases the starts in every manifest shard it patches (58/58 when every shard received a new
-  video; 5/58 in a run of the real entry point that added 4 videos). Their B0 packages erased 0 (repeated on 2026-12-01 with the new builds, which also
-  keep the backfill's run id in Video Master and in the manifest).
+  video; 5/58 in a run of the real entry point that added 4 videos). Their B0 packages erased 0 (repeated on 2026-12-04 with the builds above, which also
+  keep the backfill's run id where Video Master and the manifest both carry it).
 - The reducer and the lifecycle never rewrite stored records, so their live packages remain safe rollback targets (measured: 0 erased).
+- A backfill rollback excludes concurrent writers only if every live history-worker and collector package holds the manifest write protocol
+  ([backfill plan](f37-backfill-plan.md), "Concurrent writers"): for the collector `main`, `dynamodb_store` and `tracking_manifest`, for the history
+  worker `history_worker`, `dynamodb_store` and `tracking_manifest`. The candidates above hold it; the packages live today and every earlier build do
+  not: run no backfill rollback while one of those is live.
 - Do not run a manifest-writing maintenance script (topic, title or classification backfills) from a checkout older than this branch once starts exist.
 - Any later patch release must start from the then-current live package.
 - Data recovery of last resort: point-in-time recovery of `YobiVideoMaster` (to a new table); versioned history bucket.

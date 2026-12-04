@@ -20,7 +20,7 @@ from tests.f37_validation.pipeline_env import BUCKET, publish_manifest_from_mast
 from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa: F401  (the fixture and its helpers)
     IDS, RAW_START, START, _backfill, _everything, _items, _manifest, _rollback, _store, _youtube, world,
 )
-from tracking.tracking_manifest import ManifestEntry, S3TrackingManifestStore, deserialize_manifest, patch_shard, publish_tracking_manifest, serialize_manifest
+from tracking.tracking_manifest import ManifestEntry, S3TrackingManifestStore, deserialize_manifest, patch_shard, serialize_manifest
 from tracking.tracking_schedule import is_due_today
 
 pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
@@ -376,7 +376,7 @@ def test_a_full_publish_of_an_unmarked_value_stays_unmarked_and_is_never_cleared
         return dynamodb_store.set_video_actual_start(video_id, start, run_id)
 
     _backfill(world, tmp_path, write_start=beaten)
-    publish_tracking_manifest(dynamodb_store.load_videos(), _store(world))
+    publish_manifest_from_master(world)
     assert _entries(world).actual_start_backfill_run is None
 
     for _ in range(2):
@@ -716,12 +716,10 @@ def test_an_unreadable_video_master_at_the_manifest_write_clears_nothing(world, 
 
 @pytest.mark.parametrize("switch", ["true", None])
 @pytest.mark.parametrize("afterwards", ["rollback_again", "lifecycle_confirms", "next_observation"])
-def test_a_stale_copy_the_worker_writes_after_a_rollback_is_caught_by_verify_and_never_taken_as_a_start(
-    world, tmp_path, monkeypatch, capsys, switch, afterwards
-):
-    """The rollback removes the value after the worker's last read of Video Master, and the manifest lacked the copy: the rollback has no reason to write
-    that shard, so nothing rejects the worker's write. The stale date and run id land after a rollback run that ended clean. Video Master stays empty,
-    --verify refuses, and neither the rollback, nor a later confirmation, nor the next observation is misled by the copy."""
+def test_a_rollback_between_the_worker_s_last_read_and_its_manifest_write_leaves_no_stale_copy(world, tmp_path, monkeypatch, switch, afterwards):
+    """The rollback removes the value after the worker's last read of Video Master, and the manifest lacked the copy. The rollback writes that shard
+    anyway, so the worker's older write is rejected, reads Video Master again and writes no start. A later confirmation or observation starts from
+    Video Master."""
     _backfill(world, tmp_path)
     run = _items()[TARGET]["actualStartBackfillRun"]
     for video_id in IDS:
@@ -737,21 +735,17 @@ def test_a_stale_copy_the_worker_writes_after_a_rollback_is_caught_by_verify_and
 
     _worker_run(world, monkeypatch, switch, "after_final_read", roll_back)
 
-    assert codes == [0]  # that run cannot see a write that has not happened yet
+    assert codes == [0]
     assert "actualStartAt" not in _items()[TARGET] and "actualStartBackfillRun" not in _items()[TARGET]
-    assert _copy(world) == (START, run)  # the stale copy did land
-    capsys.readouterr()
-    before = _everything(world)
-    assert _run(tmp_path, "--verify") == 1 and "NOT VERIFIED" in capsys.readouterr().out
-    assert _everything(world) == before
+    assert _copy(world) == (None, None) and _run(tmp_path, "--verify") == 0
 
-    if afterwards == "lifecycle_confirms":  # an independent confirmation now stands behind the date: only the stale id goes
+    if afterwards == "lifecycle_confirms":  # an independent confirmation now stands behind the date: it is kept and reaches the manifest unmarked
         _confirm()
-        assert _run(tmp_path, "--execute", "--yes") == 1
-        assert _unmarked() and _copy(world) == (START, None)
+        assert _run(tmp_path, "--execute", "--yes") == 1 and _unmarked()
+        publish_manifest_from_master(world)
         _assert_preserved_and_ambiguous(world, tmp_path)
         return
-    if afterwards == "next_observation":  # Video Master is what the next write starts from: the copy is replaced, never read back as a start
+    if afterwards == "next_observation":
         stored = dynamodb_store.get_video(TARGET)
         due = next(day for day in (yesterday_in_tokyo() + timedelta(days=n) for n in range(1, 40))
                    if is_due_today(TARGET, stored.published_at, stored.activity_state, day))

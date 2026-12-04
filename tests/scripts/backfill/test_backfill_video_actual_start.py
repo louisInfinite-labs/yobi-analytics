@@ -69,6 +69,10 @@ class _Env:
         self.master[video_id] = start
         return True
 
+    def read_start_now(self, video_id):
+        """The fake master's current value, as the mirror asks for it."""
+        return self.master.get(video_id), None
+
     def patch(self, store, shard, apply):
         probe = {}
         import tracking.tracking_manifest as manifest
@@ -79,7 +83,7 @@ class _Env:
 
     def run(self, rows, **kwargs):
         return run_backfill(rows, execute=True, manifest_store=object(), youtube_factory=lambda: object(), get_statistics=self.get_statistics,
-                            write_start=self.write_start, patch=self.patch, **kwargs)
+                            write_start=self.write_start, patch=self.patch, read_start_now=self.read_start_now, **kwargs)
 
 
 def _answer(video_id, start="2026-09-14T15:30:00Z", **fields):

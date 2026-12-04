@@ -21,7 +21,20 @@ Each (videoId, value) is looked at in two places, Video Master (strongly consist
 Video Master decides about the manifest. Where the manifest holds the value with a run id of this ledger but Video Master holds that value without any id,
 someone else stands behind the date now: the manifest keeps it and only the stale id is dropped. Video Master is read again as each manifest copy is
 written, and once more after a copy is cleared. Where such a confirmation appeared (or disappeared) meanwhile, the copy is left (or put back) with its
-date, counted as failed, and decided afresh by the next run.
+date, counted as failed, and decided afresh by the next run. A run that was stopped before it could put such a date back restores it when run again.
+
+The fencing write. Video Master and the manifest cannot be written together, and a writer that read an item before its removal may be about to copy it to
+the manifest. So every shard this run removed from, or is about to record as rolled back, is written after the removals, whether or not any of its entries
+changed. Every shard write moves the shard's version, and every writer of a backfill run id reads the version first, then Video Master, and writes only
+while that version holds: its write either lands before this one (and is judged by it) or is rejected and rebuilt from what Video Master holds then. Then
+Video Master is read once more: a removed value stored again is a failure. Nothing is recorded as rolled back unless both succeeded; a missing shard cannot
+be written this way, so its videos are left untouched.
+
+What users are served. The published per-creator ranking results of the report dates the public reads fall back over still carry the removed dates.
+--execute rewrites those rows with what Video Master holds now, then requires that no daily pipeline run holds the execution lock for those dates (a
+ranking build that read the manifest earlier could still publish the old date) and then reads the results again. If the lock is held or cannot be read, or
+any removed date is still published, the run ends PARTIAL. --verify makes the same checks without writing. Results requested for an explicit older report
+date stay as they were published.
 
 Ambiguous copies are resolved by a person: check them, then list the ones that stay in a file and record that with --accept-kept. Nothing is deleted by
 that; a copy with the recorded value and this ledger's run id is still removed by --execute whatever was accepted.
@@ -30,20 +43,19 @@ Progress is recorded in the same ledger ("removing" before a change, "rolledBack
 and running it again changes nothing more.
 
 --verify (read only) is the only thing that finishes a rollback. It succeeds only if the file is a valid ledger of this bucket and table with an
-unbroken last line, every entry has a recorded rollback or acceptance, nothing of this ledger is still stored and nothing is ambiguous. It also scans
+unbroken last line, every entry has a recorded rollback or acceptance, nothing of this ledger is still stored or published and nothing is ambiguous. It also scans
 all of Video Master and every manifest shard for values carrying any backfill run id: one of this ledger's runs on a video the ledger does not list
 means lines are missing; a run the ledger does not know means this file is not all the evidence (roll back and verify that run's ledger, or, if its values
-are meant to stay, name it with --other-run). An --execute run is never final by itself: a history worker that read an item before its removal can store
-the value and id again, so run --verify after the next daily pipeline, and repeat --execute and --verify until it reports VERIFIED. A ledger covers only
-its own runs: verify every ledger used. Not detectable: a value that has lost its run id AND whose ledger lines are gone.
+are meant to stay, name it with --other-run). An --execute run is never final by itself: a writer function older than the guarded put can still store a
+whole item it read before the removal, so run --verify after the next daily pipeline, and repeat --execute and --verify until it reports VERIFIED. A
+ledger covers only its own runs: verify every ledger used. Not detectable: a value that has lost its run id AND whose ledger lines are gone.
 
-What it does not undo: ranking results already built (the next daily reducer run rebuilds them), and starts a switched-on writer function observes
-itself (switch the writers off first if the field must stay absent). Run it while no backfill is running and outside the daily pipeline. Last resort for
-data loss: DynamoDB point-in-time recovery into a new table.
+What it does not undo: starts a switched-on writer function observes itself (switch the writers off first if the field must stay absent). Run it while no
+backfill is running and outside the daily pipeline. Last resort for data loss: DynamoDB point-in-time recovery into a new table.
 
 Safety: dry run by default (reads only the ledger); --reconcile and --verify also read Video Master and the manifest and write nothing; --execute needs
 --yes and --accept-kept needs --yes (it writes only the ledger); all but the dry run need YOBI_HISTORY_BUCKET, and the ledger must name that bucket and
-this Video Master table; reads and writes are paced; one rollback or backfill at a time per ledger (--execute, --accept-kept and --verify hold a lock on it
+this Video Master table; --execute and --verify also list and read the published ranking results (--execute writes them) and read the execution-lock table; reads and writes are paced; one rollback or backfill at a time per ledger (--execute, --accept-kept and --verify hold a lock on it
 and a second process is turned away); --report-file may replace only an earlier report, never a ledger, a checkpoint, the --accept-kept file or any other file.
 
 Exit codes: 0 dry run, or nothing failed and nothing ambiguous (--verify: VERIFIED); 1 PARTIAL (something failed: re-run), NEEDS REVIEW (ambiguous
@@ -58,6 +70,7 @@ import os
 import sys
 from collections import Counter
 from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -81,7 +94,8 @@ from scripts.backfill.backfill_video_actual_start import (  # noqa: E402
     scan_catalog_items,
 )
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video  # noqa: E402
-from tracking.tracking_manifest import ManifestEntry, patch_shard  # noqa: E402
+from stores.video_ranking_store import VIDEO_RANKING_PREFIX  # noqa: E402
+from tracking.tracking_manifest import PATCH_SHARD_MAX_ATTEMPTS, ManifestEntry, patch_shard  # noqa: E402
 from tracking.video_master import ACTUAL_START_BACKFILL_RUN_ATTR  # noqa: E402
 
 STATE_REMOVING = "removing"
@@ -94,8 +108,7 @@ STATUS_PARTIAL = "PARTIAL (re-run --execute)"
 STATUS_NEEDS_REVIEW = "NEEDS REVIEW (ambiguous values were left in place)"
 STATUS_VERIFIED = "VERIFIED (nothing of this ledger is left to remove)"
 STATUS_NOT_VERIFIED = "NOT VERIFIED"
-NOT_FINAL_NOTE = ("Not final yet: a history-writer run that read an item before its removal can store it again. After the next daily pipeline run "
-                  "--verify.")
+NOT_FINAL_NOTE = "Not final yet: after the next daily pipeline run --verify."
 
 _OUTCOMES = ("removed", "otherRun", "independent", "kept", "reobserved", "alreadyRolledBack", "alreadyGone", "notLanded")
 
@@ -123,6 +136,16 @@ class Decision:
     def changes_stored_data(self) -> bool:
         """Whether --execute would write anything for this entry."""
         return self.remove_master or self.clear_manifest or self.drop_manifest_run
+
+
+@dataclass(frozen=True)
+class ManifestTarget:
+    """One ledger value to look for on a manifest entry while its shard is written."""
+
+    value: str
+    run_ids: frozenset[str]
+    change: str | None = None  # the change decided from the shard as read: "clear" or "dropRunId"; None: nothing was, only a later copy is handled
+    restore: bool = False  # an interrupted run may have cleared a date another writer confirmed: put it back if so
 
 
 def planned_entries(ledger_path: Path) -> list[LedgerEntry]:
@@ -217,13 +240,14 @@ def decide(entry: LedgerEntry, master: StoredStart, manifest: StoredStart) -> De
 
 
 def _patch_manifest_copies(
-    manifest_store: Any, shard: int, planned: dict[str, list[tuple[str, frozenset[str], str]]], *, read: Callable[[str], StoredStart],
+    manifest_store: Any, shard: int, targets: dict[str, list[ManifestTarget]], *, read: Callable[[str], StoredStart],
     patch: Callable[..., Any], read_pacer: Pacer | None,
 ) -> tuple[dict[str, str], set[str]]:
-    """Make one shard's planned manifest changes, each only if Video Master still calls for it as the copy is replaced.
+    """Write one shard after the removals: the fencing write (see the module docstring), making each manifest change Video Master calls for as the copy
+    is replaced. The shard is written even when nothing in it changes.
 
-    Returns (videoId -> the change made, videoIds whose cleared date had to be put back). A video missing from the first was left alone. Raises when the
-    shard or Video Master cannot be read or written."""
+    Returns (videoId -> the change made: "clear", "dropRunId" or "restore", videoIds whose cleared date had to be put back). A video whose decided
+    change is missing from the first was left alone. Raises when the shard or Video Master cannot be read or written."""
     applied: dict[str, str] = {}
     cleared: dict[str, str] = {}  # videoId -> the date removed from the manifest
 
@@ -234,20 +258,23 @@ def _patch_manifest_copies(
         return read(video_id)
 
     def apply(current: list[ManifestEntry]) -> list[ManifestEntry]:
-        """The shard's entries with the changes made; both ownership and Video Master are checked again on the entries being replaced."""
+        """The shard's entries with the changes made; both ownership and Video Master are checked on the entries being replaced."""
         applied.clear()
         cleared.clear()
         result = []
         for item in current:
-            for value, run_ids, change in planned.get(item.video_id, ()):
-                if item.actual_start_at != value or item.actual_start_backfill_run not in run_ids:
-                    continue
-                if _manifest_change(value, look(item.video_id)) != change:
-                    continue  # Video Master changed after the decision: this copy is left as it is
-                applied[item.video_id] = change
-                if change == "clear":
-                    cleared[item.video_id] = value
-                item = replace(item, actual_start_at=value if change == "dropRunId" else None, actual_start_backfill_run=None)
+            for target in targets.get(item.video_id, ()):
+                if item.actual_start_at == target.value and item.actual_start_backfill_run in target.run_ids:
+                    change = _manifest_change(target.value, look(item.video_id))
+                    if target.change not in (None, change):
+                        continue  # Video Master changed after the decision: this copy is left as it is
+                    applied[item.video_id] = change
+                    if change == "clear":
+                        cleared[item.video_id] = target.value
+                    item = replace(item, actual_start_at=target.value if change == "dropRunId" else None, actual_start_backfill_run=None)
+                elif target.restore and item.actual_start_at is None and look(item.video_id) == StoredStart(target.value, None):
+                    applied[item.video_id] = "restore"
+                    item = replace(item, actual_start_at=target.value, actual_start_backfill_run=None)
             result.append(item)
         return result
 
@@ -275,8 +302,9 @@ def run_rollback(
 ) -> dict[str, Any]:
     """Reconcile the ledger entries with what is stored and, with execute=True, remove this ledger's own copies.
 
-    Works one manifest shard at a time: read, decide, record "removing", remove from Video Master, patch the manifest once, record "rolledBack". Anything
-    that fails is counted, leaves its entry unsettled and is finished by the next run. Without execute nothing at all is written.
+    Works one manifest shard at a time: read, decide, record "removing", remove from Video Master, write the shard (the fencing write), read Video Master
+    again, record "rolledBack". Anything that fails is counted, leaves its entry unsettled and is finished by the next run. Without execute nothing at all
+    is written.
     """
     by_shard: dict[int, list[LedgerEntry]] = {}
     for entry in entries:
@@ -284,47 +312,55 @@ def run_rollback(
     outcomes: Counter[str] = Counter()
     unproven: list[dict[str, str]] = []
     summary: dict[str, Any] = {"planned": sum(map(len, by_shard.values())), "failed": 0, "manifestFailed": 0,
-                               "manifestShardsPatched": 0, "manifestEntriesCleared": 0, "manifestRunIdsDropped": 0, "pendingChanges": 0}
+                               "manifestShardsPatched": 0, "manifestEntriesCleared": 0, "manifestRunIdsDropped": 0, "manifestDatesRestored": 0,
+                               "pendingChanges": 0}
 
-    def failed(video_id: str, what: str, exc: Exception | None = None) -> None:
+    def failed(video_id: str, what: str, exc: Exception | None = None, reason: str = "the item changed after it was read") -> None:
         """Report one video's failed step and count it."""
-        print(f"{what} failed for {video_id}: {type(exc).__name__ if exc else 'the item changed after it was read'}", file=sys.stderr)
+        print(f"{what} failed for {video_id}: {type(exc).__name__ if exc else reason}", file=sys.stderr)
         summary["failed"] += 1
+
+    def look(video_id: str) -> StoredStart:
+        """Video Master's copy now, paced."""
+        if read_pacer is not None:
+            read_pacer.wait()
+        return read(video_id)
 
     for shard, group in sorted(by_shard.items()):
         try:
-            manifest = {item.video_id: StoredStart(item.actual_start_at, item.actual_start_backfill_run)
-                        for item in manifest_store.read_shard_for_patch(shard)[0]}
+            current, version = manifest_store.read_shard_for_patch(shard)
+            if version is None:
+                raise LookupError("the manifest shard does not exist")  # it could not be fenced
+            manifest = {item.video_id: StoredStart(item.actual_start_at, item.actual_start_backfill_run) for item in current}
         except Exception as exc:  # nothing is changed for a shard whose manifest cannot be read
             for entry in group:
                 failed(entry.video_id, "manifest read", exc)
             continue
-        decided: list[tuple[LedgerEntry, StoredStart, Decision]] = []
+        decided: list[tuple[LedgerEntry, StoredStart, StoredStart, Decision]] = []
         for entry in group:
-            if read_pacer is not None:
-                read_pacer.wait()
             try:
-                stored = read(entry.video_id)
+                stored = look(entry.video_id)
             except Exception as exc:
                 failed(entry.video_id, "read", exc)
                 continue
             copy = manifest.get(entry.video_id, StoredStart())
             decision = decide(entry, stored, copy)
-            decided.append((entry, stored, decision))
+            decided.append((entry, stored, copy, decision))
             if decision.ambiguous:
                 in_master = "videoMaster" in decision.ambiguous
                 unproven.append({"videoId": entry.video_id, "actualStartAt": entry.actual_start_at, "ledgerState": entry.state,
                                  "storedValue": (stored if in_master else copy).value, "storedIn": "videoMaster" if in_master else "manifestOnly"})
         if not execute:
-            outcomes.update(decision.outcome for _entry, _stored, decision in decided)
-            summary["pendingChanges"] += sum(d.changes_stored_data for _entry, _stored, d in decided)
+            outcomes.update(decision.outcome for *_rest, decision in decided)
+            summary["pendingChanges"] += sum(d.changes_stored_data for *_rest, d in decided)
             continue
         if ledger is not None:  # recorded BEFORE the changes: a stopped run still knows these are its own to finish
             ledger.append({"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": STATE_REMOVING}
-                          for e, _stored, d in decided if d.remove_master or d.clear_manifest)
-        planned: dict[str, list[tuple[str, frozenset[str], str]]] = {}  # videoId -> (value, this ledger's run ids, change)
+                          for e, _stored, _copy, d in decided if d.remove_master or d.clear_manifest)
+        targets: dict[str, list[ManifestTarget]] = {}
+        fence: set[str] = set()  # videos whose shard write must succeed before anything about them counts as done
         done: list[LedgerEntry] = []
-        for entry, stored, decision in decided:
+        for entry, stored, copy, decision in decided:
             if decision.remove_master:
                 if write_pacer is not None:
                     write_pacer.wait()
@@ -336,24 +372,42 @@ def run_rollback(
                     failed(entry.video_id, "removal", exc)
                     continue
             outcomes[decision.outcome] += 1
-            if decision.clear_manifest or decision.drop_manifest_run:
-                planned.setdefault(entry.video_id, []).append((entry.actual_start_at, entry.run_ids, "clear" if decision.clear_manifest else "dropRunId"))
+            change = "clear" if decision.clear_manifest else "dropRunId" if decision.drop_manifest_run else None
+            restore = entry.state == STATE_REMOVING and stored == StoredStart(entry.actual_start_at, None) and copy.value is None
+            targets.setdefault(entry.video_id, []).append(ManifestTarget(entry.actual_start_at, entry.run_ids, change, restore))
+            if decision.remove_master or change or restore or decision.settled:
+                fence.add(entry.video_id)
             if decision.settled:
                 done.append(entry)
-        if planned:
+        if fence:
+            fenced = {video_id: targets[video_id] for video_id in fence}
+            decided_changes = {video_id for video_id, found in fenced.items() if any(target.change for target in found)}
             try:
-                applied, put_back = _patch_manifest_copies(manifest_store, shard, planned, read=read, patch=patch, read_pacer=read_pacer)
-                summary["manifestShardsPatched"] += 1
+                applied, put_back = _patch_manifest_copies(manifest_store, shard, fenced, read=read, patch=patch, read_pacer=read_pacer)
+            except Exception as exc:  # Video Master is done; the entries stay unsettled so the next run finishes the manifest
+                print(f"manifest write failed for shard {shard:02d}: {type(exc).__name__}", file=sys.stderr)
+                summary["manifestFailed"] += len(fence)
+                done = [entry for entry in done if entry.video_id not in fence]
+            else:
+                summary["manifestShardsPatched"] += bool(applied or decided_changes)
                 summary["manifestEntriesCleared"] += sum(change == "clear" for video_id, change in applied.items() if video_id not in put_back)
                 summary["manifestRunIdsDropped"] += sum(change == "dropRunId" for change in applied.values())
-                conflicts = (set(planned) - set(applied)) | put_back
+                summary["manifestDatesRestored"] += sum(change == "restore" for change in applied.values())
+                conflicts = (decided_changes - set(applied)) | put_back
                 for video_id in sorted(conflicts):
                     failed(video_id, "manifest change")
+                # The shard is fenced; a removed value that is back in Video Master now was stored by a write this run cannot exclude.
+                for video_id in sorted(fence - conflicts):
+                    try:
+                        now_stored = look(video_id)
+                    except Exception as exc:
+                        failed(video_id, "final read", exc)
+                        conflicts.add(video_id)
+                        continue
+                    if now_stored.value in {t.value for t in fenced[video_id]} and any(now_stored.run_id in t.run_ids for t in fenced[video_id]):
+                        failed(video_id, "final check", reason="the removed value was stored again")
+                        conflicts.add(video_id)
                 done = [entry for entry in done if entry.video_id not in conflicts]
-            except Exception as exc:  # Video Master is done; the entries stay unsettled so the next run finishes the manifest
-                print(f"manifest patch failed for shard {shard:02d}: {type(exc).__name__}", file=sys.stderr)
-                summary["manifestFailed"] += len(planned)
-                done = [entry for entry in done if entry.video_id not in planned]
         if ledger is not None:
             ledger.append({"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": STATE_ROLLED_BACK} for e in done)
 
@@ -366,6 +420,138 @@ def run_rollback(
     else:
         summary["status"] = STATUS_NEEDS_REVIEW if unproven else STATUS_COMPLETE
     return summary
+
+
+# --- what users are served -----------------------------------------------------------------------------------------------------------------------
+
+
+def public_report_dates() -> list[date]:
+    """The report dates a public read without an explicit date can be answered from: the read API's own fallback window."""
+    from api.read_api import _leaderboard_report_dates  # the reader's definition, so the two cannot drift
+
+    return _leaderboard_report_dates(None)
+
+
+def running_pipeline_dates(dates: Iterable[date], *, table: Any = None, now: datetime | None = None) -> list[date]:
+    """Those of these report dates whose daily pipeline run holds the execution lock now (strongly consistent reads). Raises when that is unknown."""
+    from collection import execution_lock
+
+    table = table or execution_lock._table()  # noqa: SLF001 - this repository's own resource cache
+    moment = (now or datetime.now(timezone.utc)).timestamp()
+    running = []
+    for report_date in dates:
+        item = table.get_item(Key={"reportDate": report_date.isoformat()}, ConsistentRead=True).get("Item") or {}
+        if item.get("status") == execution_lock.STATUS_IN_PROGRESS and item.get("expiresAt", 0) > moment:
+            running.append(report_date)
+    return running
+
+
+def _published_keys(ranking_store: Any, report_date: date) -> list[str]:
+    """Every published ranking object of one report date."""
+    paginator = ranking_store.s3_client.get_paginator("list_objects_v2")
+    pages = paginator.paginate(Bucket=ranking_store.bucket_name, Prefix=f"{VIDEO_RANKING_PREFIX}/date={report_date.isoformat()}/")
+    return [item["Key"] for page in pages for item in page.get("Contents", ())]
+
+
+def _replace_published_result(ranking_store: Any, key: str, payload: dict[str, Any], version: str) -> bool:
+    """Write a corrected result only while the object is still the version it was corrected from. False when it is not."""
+    try:
+        ranking_store.s3_client.put_object(
+            Bucket=ranking_store.bucket_name, Key=key, Body=json.dumps(payload).encode("utf-8"), ContentType="application/json", IfMatch=version
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in {"PreconditionFailed", "412"}:
+            return False
+        raise
+    return True
+
+
+def published_removed_starts(
+    entries: Iterable[LedgerEntry], *, manifest_store: Any, ranking_store: Any, read: Callable[[str], StoredStart] = read_start,
+    read_pacer: Pacer | None = None, correct: bool = False,
+) -> tuple[int, set[str]]:
+    """Find, and with correct=True replace, published ranking rows that still show a value of this ledger which nothing stored stands behind.
+
+    A shown value is backed when Video Master holds it now, or the manifest holds it without a run id of this ledger. An unbacked row takes what Video
+    Master holds (usually nothing, so the video is served as undated). Returns (rows corrected, videoIds still showing an unbacked value). Raises when
+    anything cannot be listed, read or written, so an incomplete answer is never returned."""
+    values: dict[str, dict[str, frozenset[str]]] = {}  # videoId -> value -> this ledger's run ids for it
+    for entry in entries:
+        values.setdefault(entry.video_id, {})[entry.actual_start_at] = entry.run_ids
+    manifests: dict[int, dict[str, StoredStart]] = {}
+    stored: dict[str, StoredStart] = {}
+
+    def unbacked(video_id: str, shown: str) -> StoredStart | None:
+        """Video Master's copy when nothing stands behind the shown value, else None."""
+        if video_id not in stored:
+            if read_pacer is not None:
+                read_pacer.wait()
+            stored[video_id] = read(video_id)
+        master = stored[video_id]
+        if master.value == shown:
+            return None
+        shard = shard_for_video(video_id)
+        if shard not in manifests:
+            manifests[shard] = {item.video_id: StoredStart(item.actual_start_at, item.actual_start_backfill_run)
+                                for item in manifest_store.read_shard_for_patch(shard)[0]}
+        copy = manifests[shard].get(video_id, StoredStart())
+        return None if copy.value == shown and copy.run_id not in values[video_id][shown] else master
+
+    corrected = 0
+    left: set[str] = set()
+    for report_date in public_report_dates():
+        for key in _published_keys(ranking_store, report_date):
+            for _attempt in range(PATCH_SHARD_MAX_ATTEMPTS):
+                response = ranking_store.s3_client.get_object(Bucket=ranking_store.bucket_name, Key=key)
+                payload = json.loads(response["Body"].read())
+                wrong = []
+                for row in payload.get("videos", ()):
+                    shown = row.get("actualStartAt")
+                    if shown is not None and shown in values.get(row.get("videoId"), ()):
+                        master = unbacked(row["videoId"], shown)
+                        if master is not None:
+                            wrong.append((row, master))
+                if not wrong or not correct:
+                    left.update(row["videoId"] for row, _master in wrong)
+                    break
+                for row, master in wrong:
+                    row["actualStartAt"] = master.value
+                if _replace_published_result(ranking_store, key, payload, response["ETag"]):
+                    corrected += len(wrong)
+                    break
+            else:  # the object kept changing under the correction
+                left.update(row["videoId"] for row, _master in wrong)
+    return corrected, left
+
+
+def public_gaps(
+    entries: list[LedgerEntry], *, manifest_store: Any, ranking_store: Any, read_pacer: Pacer | None = None, correct: bool = False
+) -> tuple[int, list[str]]:
+    """(rows corrected, why users may still be served a removed date; empty when they cannot be). The order matters: correct, then require that no
+    pipeline run is in progress, then read the results again, so a ranking build that finished in between is seen and one that starts later reads the
+    fenced manifest."""
+    corrected, reasons = 0, []
+
+    def attempt(what: str, step: Callable[[], Any]) -> Any:
+        """Run one step; a failure is a reason, never silence."""
+        try:
+            return step()
+        except Exception as exc:  # noqa: BLE001 - unknown is not success
+            reasons.append(f"{what} ({type(exc).__name__}): run again")
+            return None
+
+    arguments: dict[str, Any] = {"manifest_store": manifest_store, "ranking_store": ranking_store, "read_pacer": read_pacer}
+    if correct:
+        done = attempt("the published results could not be corrected", lambda: published_removed_starts(entries, correct=True, **arguments))
+        corrected = done[0] if done else 0
+    running = attempt("whether the daily pipeline is running could not be read", lambda: running_pipeline_dates(public_report_dates()))
+    if running:
+        reasons.append(f"the daily pipeline is running for {', '.join(d.isoformat() for d in running)}, and may publish what it read earlier: run again "
+                       "after it finishes")
+    checked = attempt("the published results could not be checked", lambda: published_removed_starts(entries, **arguments))
+    if checked and checked[1]:
+        reasons.append(f"{len(checked[1])} video(s) are still published with a removed start, for example {sorted(checked[1])[:5]}: run --execute")
+    return corrected, reasons
 
 
 def verification_gaps(summary: dict[str, Any], entries: Iterable[LedgerEntry], *, unfinished_line: bool) -> list[str]:
@@ -536,6 +722,7 @@ def _run(args: argparse.Namespace, ledger_path: Path, bucket_name: str, *, accep
     if not (args.execute or reads):
         print("\nRESULT: DRY RUN")
         return 0
+    from stores.video_ranking_store import S3VideoRankingStore
     from tracking.tracking_manifest import S3TrackingManifestStore
 
     manifest_store = S3TrackingManifestStore(bucket_name)
@@ -560,8 +747,14 @@ def _run(args: argparse.Namespace, ledger_path: Path, bucket_name: str, *, accep
         write_pacer=Pacer(args.max_writes_per_second),
     )
     clean = summary["status"] == STATUS_COMPLETE
+    if args.execute or args.verify:
+        corrected, public = public_gaps(entries, manifest_store=manifest_store, ranking_store=S3VideoRankingStore(bucket_name),
+                                        read_pacer=Pacer(args.max_reads_per_second), correct=args.execute)
+        summary["publishedRowsCorrected"] = corrected
+        if args.execute and public:
+            clean, summary["status"], summary["notVerifiedReasons"] = False, STATUS_PARTIAL, public
     if args.verify:
-        reasons = verification_gaps(summary, entries, unfinished_line=loaded.unfinished_line)
+        reasons = verification_gaps(summary, entries, unfinished_line=loaded.unfinished_line) + public
         try:
             copies = stored_marked_copies(manifest_store, read_pacer=Pacer(args.max_reads_per_second))
             reasons += uncovered_copies(copies, entries, loaded.run_ids, frozenset(args.other_run))
@@ -578,7 +771,7 @@ def _run(args: argparse.Namespace, ledger_path: Path, bucket_name: str, *, accep
     print(f"\nRESULT: {summary['status']}")
     for reason in summary.get("notVerifiedReasons", ()):
         print(f"  - {reason}")
-    if args.execute and (summary["removed"] or summary["manifestEntriesCleared"] or summary["manifestRunIdsDropped"]):
+    if args.execute and (summary["removed"] or summary["manifestEntriesCleared"] or summary["manifestRunIdsDropped"] or summary["publishedRowsCorrected"]):
         print(NOT_FINAL_NOTE)
     return 0 if clean and report_written else 1  # the run is over; a lost report makes it exit 1
 

@@ -765,14 +765,16 @@ def _persist_observed_starts_to_manifest(
 def _manifest_start(entry: ManifestEntry, written: Video, reread) -> tuple[str | None, str | None]:
     """(actualStartAt, backfill run id) the manifest entry should take from a written update.
 
-    As written, unless it carries a backfill run id: the completion lifecycle or the rollback can have removed that since the put, so then it is what Video
-    Master holds now. If that cannot be read, the entry keeps what it has: nothing is added and nothing is deleted."""
-    if written.actual_start_backfill_run is None:
+    As written, except in two cases where the answer is what Video Master holds now: the update carries a backfill run id (the completion lifecycle or
+    the rollback can have removed it since the put), or it has no start while the entry has one (the backfill can have stored and mirrored it since this
+    worker's read). If Video Master cannot be read, the entry keeps what it has: nothing is added and nothing is deleted."""
+    erases = written.actual_start_at is None and entry.actual_start_at is not None
+    if written.actual_start_backfill_run is None and not erases:
         return written.actual_start_at, None
     try:
         stored = reread(written.video_id)
     except Exception as exc:  # noqa: BLE001 - the rest of the patch must still land, because a retry skips rows already written
-        print(f"Warning: {written.video_id!r}: its backfill run id could not be checked against Video Master ({exc}); the manifest's start is left as it was")
+        print(f"Warning: {written.video_id!r}: its start could not be checked against Video Master ({exc}); the manifest's start is left as it was")
         return entry.actual_start_at, entry.actual_start_backfill_run
     return (None, None) if stored is None else (stored.actual_start_at, stored.actual_start_backfill_run)
 
@@ -823,8 +825,9 @@ def _patch_manifest_activity_states(
     _patch_manifest_with_new_videos_if_configured ever adds a brand-new
     manifest entry.
 
-    A start carrying a backfill run id is checked against Video Master again on every attempt (see _manifest_start), so an id removed after the put is not
-    written here. A removal landing after that read can still leave the old id on the manifest; the rollback judges it against Video Master.
+    A start carrying a backfill run id is checked against Video Master again on every attempt (see _manifest_start), and the shard is written only while it
+    is still the version read before that check. The rollback writes every shard it removes from, so a patch built on a read made before a removal is
+    rejected and rebuilt. A completion lifecycle removing only the run id after that read can still leave the old id beside the unchanged date.
     """
     updates_by_video = {video.video_id: video for video in updates}
     reread = getattr(video_master_store, "get_video_consistent", None) or video_master_store.get_video

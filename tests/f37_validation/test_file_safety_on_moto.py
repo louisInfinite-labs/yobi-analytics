@@ -189,22 +189,23 @@ def test_an_older_checkpoint_without_the_run_map_still_loads_and_resumes(world, 
     assert set(json.loads(path.read_text(encoding="utf-8"))) == {"settled", "manifestPending", "manifestPendingRuns"}
 
 
-def test_a_value_mirrored_from_an_older_checkpoint_has_no_proof_and_the_rollback_keeps_its_manifest_copy(world, tmp_path):
-    """An older file cannot say which run wrote a pending start: its manifest copy carries no run id, so it is left for review, never removed."""
+def test_a_value_mirrored_from_an_older_checkpoint_takes_its_proof_from_video_master(world, tmp_path):
+    """An older file cannot say which run wrote a pending start, but Video Master can: the manifest copy mirrors what is stored there, run id
+    included, so a rollback removes both copies and none is left behind."""
     _backfill(world, tmp_path)
     for shard in {shard_for_video(video_id) for video_id in IDS}:  # the manifest forgets the copies, as if the run had stopped before mirroring them
         patch_shard(_store(world), shard, lambda entries: [replace(e, actual_start_at=None, actual_start_backfill_run=None) if e.video_id in IDS else e for e in entries])
     older = {"settled": {}, "manifestPending": {video_id: START for video_id in IDS}}
     (tmp_path / "ledger.jsonl.checkpoint").write_text(json.dumps(older), encoding="utf-8")
 
-    _backfill(world, tmp_path)  # flushes the pending starts, without the run that wrote them
+    _backfill(world, tmp_path)  # flushes the pending starts
     assert all(_manifest(world)[video_id] == START for video_id in IDS)
 
     result = _rollback(world, tmp_path)
 
-    assert result["status"].startswith("NEEDS REVIEW") and {item["videoId"] for item in result["unprovenVideos"]} == set(IDS)
-    assert all(_items()[video_id].get("actualStartAt") is None for video_id in IDS)  # the proven copies went
-    assert all(_manifest(world)[video_id] == START for video_id in IDS)  # the unproven ones stay
+    assert result["status"] == rollback.STATUS_COMPLETE and not result["unprovenVideos"]
+    assert all(_items()[video_id].get("actualStartAt") is None for video_id in IDS)
+    assert all(_manifest(world)[video_id] is None for video_id in IDS)
 
 
 def test_a_save_that_fails_leaves_the_earlier_checkpoint_whole(tmp_path, monkeypatch):
@@ -411,7 +412,8 @@ def _with_removal(monkeypatch, hook):
 
 
 def test_a_stale_writer_that_restores_a_value_during_the_rollback_is_caught_not_prevented(world, tmp_path, monkeypatch, capsys):
-    """The lock stops other runs of these tools, not a writer function: a whole-item write that lands just after a removal is found by --verify."""
+    """The lock stops other runs of these tools, not a writer function: a whole-item write that lands just after a removal is found by the rollback's
+    last look at Video Master, so the run does not report success, and --verify refuses too."""
     _backfill(world, tmp_path)
     stale, done = dynamodb_store.get_video(IDS[0]), []
 
@@ -424,9 +426,9 @@ def test_a_stale_writer_that_restores_a_value_during_the_rollback_is_caught_not_
         return removed
 
     restore = _with_removal(monkeypatch, remove_then_restore)
-    assert rollback.main(_argv(tmp_path, "--execute", "--yes")) == 0
+    assert rollback.main(_argv(tmp_path, "--execute", "--yes")) == 1
     assert _items()[IDS[0]].get("actualStartAt") == START  # restored behind the rollback's back
-    capsys.readouterr()
+    assert "the removed value was stored again" in capsys.readouterr().err
 
     assert rollback.main(_argv(tmp_path, "--verify")) == 1 and "NOT VERIFIED" in capsys.readouterr().out
     restore()

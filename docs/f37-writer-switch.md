@@ -18,7 +18,7 @@ It protects only packages built from this code. Commits up to `292ad69` do **not
 
 | Function | Off | On |
 |---|---|---|
-| history worker | stores no new start, not in Video Master and not in the manifest; one batched write as today; the guarded-write deployment check does not run, so `dynamodb:PutItem` is not used for it | F37 behaviour: starts stored, conditional put for unfinished or undated livestreams |
+| history worker | stores no new start, not in Video Master and not in the manifest; one batched write as today, except a row carrying a backfill run id, which still takes the conditional put (`dynamodb:PutItem`; no such row exists before a backfill); the guarded-write deployment check does not run | F37 behaviour: starts stored, conditional put for unfinished or undated livestreams |
 | completion lifecycle | completes the stream exactly as today | adds the start in the same update |
 | collector, ranking reducer | no switch: they only keep and pass on stored starts | same |
 | API | no switch: Stage A has no writer | same |
@@ -51,16 +51,18 @@ history worker's batched write (switch off) can replace a start that another wri
 | Package test: first-party files copied by the packager's own step; both writer entry points run in a separate process that imports nothing from the checkout; YouTube and Holodex fakes report a start for every stream | unset, empty, `false`, `TRUE`, `1`: no start added to Video Master or the manifest, no run id, the previously stored start kept, daily writes are one batched write, the lifecycle makes one update and still completes the stream. Control with `true`: starts appear |
 | Same test file | nothing packaged calls the backfill's writer; only the lifecycle passes a start to the status update |
 | Candidates rebuilt on the saved live packages, switch unset, against **today's live packages** (history worker, reducer, collector, lifecycle) | same outside requests, write calls, read answers and stored data (apart from the two new, empty manifest columns); no start stored |
-| Same candidates, switch `true` | starts stored; nothing else differs from live |
-| Data holding starts, then each candidate with the switch unset | 58 of 58 starts kept. Backfill run ids, over two daily runs of both history-worker candidates: all kept where Video Master and the manifest carry them; where only Video Master does, `b0` keeps them and `full` drops them (the value is then kept by a rollback). Control: today's live history worker erases all 58, today's live collector erases them from the manifest |
+| Same candidates, switch `true` | starts stored; nothing else differs from live. `history-worker-b0` stores none (checked 2026-12-04) |
+| Data holding starts, then each candidate with the switch unset | 58 of 58 starts kept. Backfill run ids, over two daily runs of both history-worker candidates: all kept where Video Master and the manifest carry them; where only Video Master does, both drop them (the value is then kept by a rollback; checked on the 2026-12-04 builds). Control: today's live history worker erases all 58, today's live collector erases them from the manifest |
 | Deliberately broken code (switch ignored in the worker or lifecycle, guarded write forced, default turned on) | each is caught by a test |
 
 Nothing ran against real AWS.
 
 ## Using it in Production (each step needs approval)
 
-1. Rebuild the writer packages from the merged code on top of the then-live packages and record new hashes (the 2026-12-01 local builds are in
-   [the release plan](f37-release-plan.md), Stage B). The `b0` packages are then needed only as a fallback with no F37 writer code at all.
+1. Rebuild the writer packages from the merged code on top of the then-live packages and record new hashes (the 2026-12-04 local builds are in
+   [the release plan](f37-release-plan.md), Stage B). The `b0` packages are then needed only as fallbacks that keep stored starts. `history-worker-b0`
+   holds the F37 history worker but keeps the live YouTube client, so it records no new start even with the variable `true` (it then only makes more
+   conditional puts).
 2. Deploy with the variable **absent**. Confirm after one cycle that no `actualStartAt` appears and the Stage B gates hold.
 3. Turn on one function at a time with `Set-StartWrites.ps1`, a local tool kept outside the repository (`F37_TOOLS` is its folder). It reads the function's environment,
    sets only this entry, writes it back with the revision id, never prints other values and refuses other functions. Rehearsed with a fake `aws` only.

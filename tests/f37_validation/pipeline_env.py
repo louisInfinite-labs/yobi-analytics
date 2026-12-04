@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import boto3
 
 import collection.history_worker as history_worker_module
+from collection.execution_lock import EXECUTION_LOCK_TABLE
 from collection.history_worker import collect_history_shard
 from stores import dynamodb_store
 from stores.dynamodb_store import CREATOR_ID_INDEX, VIDEO_MASTER_TABLE
@@ -28,7 +29,7 @@ def yesterday_in_tokyo() -> date:
 
 
 def create_world() -> boto3.client:
-    """Create the bucket and the Video Master table inside an active mock_aws() and return the S3 client."""
+    """Create the bucket, the Video Master table and the execution-lock table inside an active mock_aws() and return the S3 client."""
     s3 = boto3.client("s3", region_name=REGION)
     s3.create_bucket(Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": REGION})
     boto3.client("dynamodb", region_name=REGION).create_table(
@@ -36,6 +37,12 @@ def create_world() -> boto3.client:
         AttributeDefinitions=[{"AttributeName": "videoId", "AttributeType": "S"}, {"AttributeName": "creatorId", "AttributeType": "S"}],
         KeySchema=[{"AttributeName": "videoId", "KeyType": "HASH"}],
         GlobalSecondaryIndexes=[{"IndexName": CREATOR_ID_INDEX, "KeySchema": [{"AttributeName": "creatorId", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    boto3.client("dynamodb", region_name=REGION).create_table(
+        TableName=EXECUTION_LOCK_TABLE,
+        AttributeDefinitions=[{"AttributeName": "reportDate", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "reportDate", "KeyType": "HASH"}],
         BillingMode="PAY_PER_REQUEST",
     )
     return s3
@@ -65,7 +72,7 @@ def run_daily_shards(
 
 def publish_manifest_from_master(s3) -> None:
     """The collector's full manifest rebuild from the authoritative Video Master listing."""
-    publish_tracking_manifest(dynamodb_store.load_videos(), S3TrackingManifestStore(BUCKET, s3_client=s3))
+    publish_tracking_manifest(dynamodb_store.load_videos(), S3TrackingManifestStore(BUCKET, s3_client=s3), current_starts=dynamodb_store.read_current_starts)
 
 
 __all__ = [name for name in dir() if not name.startswith("_")]
