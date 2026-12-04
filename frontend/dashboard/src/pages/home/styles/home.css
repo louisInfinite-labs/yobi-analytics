@@ -1564,6 +1564,10 @@
   flex-direction: column;
 
   gap: 4px;
+
+  /* The track is as wide as its content: without this a long coverage line widens it and is cut off on a phone instead of wrapping. */
+  flex: 1 1 0;
+  contain: inline-size;
 }
 
 /* ============ Oshi Videos: phone (below 768px) ============

@@ -268,6 +268,47 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     expectIsolated(rec)
   })
 
+  for (const [locale, openLabel] of [
+    ["en", OPEN_LABEL],
+    ["zh-TW", "歷年今日: 顯示往年同一天的影片"],
+    ["ja", "過去の今日: 過去の年の同じ日の動画を表示"],
+  ]) {
+    test(`the empty and no-historical-data messages are readable without scrolling sideways (${locale})`, async ({ page }) => {
+      // Every line of text must lie inside the visible part of the shelf track: the track scrolls sideways, so a message wider than it is cut off.
+      const cutOff = () =>
+        page.locator(".oshi-videos__list .oshi-empty-state").evaluate((node) => {
+          const frame = node.closest(".oshi-videos__list")!.parentElement!.getBoundingClientRect()
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+          const bad: string[] = []
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            const range = document.createRange()
+            range.selectNodeContents(text)
+            for (const box of Array.from(range.getClientRects())) {
+              if (box.left < frame.left - 1 || box.right > Math.min(frame.right, window.innerWidth) + 1) bad.push(text.textContent ?? "")
+            }
+          }
+          return bad
+        })
+
+      const rec = await openHome(page, CREATOR_ID, { locale })
+      await page.getByRole("button", { name: openLabel }).click()
+      await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
+      const selects = page.locator("select.oshi-videos__memories-select")
+      await selects.nth(0).selectOption(String(SPECIAL_DAYS.empty.month))
+      await selects.nth(1).selectOption(String(SPECIAL_DAYS.empty.day))
+      await expect(page.locator(".oshi-memories__empty .oshi-memories__note-line")).toHaveCount(2)
+      await shot(page, `07b-empty-note-${locale}`)
+      expect(await cutOff()).toEqual([])
+      expectIsolated(rec)
+
+      await page.goto(`${DEV_ORIGIN}/?creator=${UNAVAILABLE_CREATOR_ID}`, { waitUntil: "domcontentloaded" })
+      await page.getByRole("button", { name: openLabel }).click()
+      await expect(page.locator(".oshi-videos__list .oshi-empty-state")).toHaveText(/\S/)
+      await shot(page, `09b-unavailable-${locale}`)
+      expect(await cutOff()).toEqual([])
+    })
+  }
+
   test("a creator without a historical catalog says so (not 'no videos', not an error)", async ({ page }) => {
     const rec = await openHome(page, UNAVAILABLE_CREATOR_ID)
     await toggle(page).click()
