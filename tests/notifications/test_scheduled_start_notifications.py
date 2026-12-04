@@ -583,6 +583,8 @@ def test_the_dispatcher_through_the_real_read_path_never_reaches_holodex(monkeyp
     monkeypatch.setattr(read_api, "_read_shared_live_snapshot", lambda: [_stream()])  # the persisted shared snapshot
     monkeypatch.setattr(read_api, "_read_recently_ended", lambda: None)
     monkeypatch.setattr(read_api, "_without_known_non_livestreams", lambda streams: streams)
+    monkeypatch.setattr("tracking.livestream_lifecycle.read_unstarted_video_ids", lambda: set())  # no lifecycle evidence: no table read
+    monkeypatch.setattr("tracking.livestream_lifecycle.read_never_started", lambda: [])
 
     summary = world.run(START + timedelta(seconds=10))
 

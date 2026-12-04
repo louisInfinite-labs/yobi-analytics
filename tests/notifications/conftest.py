@@ -26,6 +26,18 @@ def stub_new_video_dispatcher_environment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def stub_expired_subscription_marker(monkeypatch):
+    """A push the push service rejects as gone (404/410) makes the dispatchers mark the client's stored subscription inactive (a DynamoDB update). Tests
+    of the dispatchers never reach a table: the marker is a recording stub that reports "written". A test of the marker itself (or of what a dispatcher
+    does when it fails) patches stores.remote_config_store.mark_push_subscription_inactive on its own, which wins over this default."""
+    from stores import remote_config_store
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(remote_config_store, "mark_push_subscription_inactive", lambda *args, **kwargs: calls.append((args, kwargs)) or True)
+    return calls
+
+
+@pytest.fixture(autouse=True)
 def reset_simultaneous_dispatch_cache():
     """The simultaneous-livestream dispatcher remembers settled collisions per warm container; no test may inherit another's memory."""
     from notifications import simultaneous_dispatcher

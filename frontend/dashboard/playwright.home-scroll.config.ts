@@ -1,6 +1,8 @@
 import { defineConfig } from "@playwright/test"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
+import { OFFLINE_BROWSER_ARGS, offlineDevCommand, offlineServerEnv } from "./e2e/helpers/offline.mjs"
+import "./e2e/helpers/offlineNodeGuard.cjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, "../..")
@@ -24,12 +26,12 @@ export default defineConfig({
       reuseExistingServer: false,
     },
     {
-      command: `npm run dev -- --port ${FRONTEND_PORT} --strictPort`,
+      command: offlineDevCommand(FRONTEND_PORT),
       url: `http://localhost:${FRONTEND_PORT}`,
       reuseExistingServer: false,
-      env: { VITE_API_BASE_URL: `http://127.0.0.1:${API_PORT}` },
+      env: offlineServerEnv({ VITE_API_BASE_URL: `http://127.0.0.1:${API_PORT}` }),
     },
   ],
-  use: { baseURL: `http://localhost:${FRONTEND_PORT}` },
+  use: { baseURL: `http://localhost:${FRONTEND_PORT}`, launchOptions: { args: OFFLINE_BROWSER_ARGS } },
   projects: [{ name: "chromium", use: { browserName: "chromium" } }],
 })

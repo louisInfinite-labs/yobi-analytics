@@ -14,6 +14,7 @@ import {
   launchGuarded,
   launchGuardedPersistent,
 } from "../helpers/automationGuard.mjs"
+import { OFFLINE_BROWSER_ARGS } from "../helpers/offline.mjs"
 import { test as smokeTest } from "../smoke/helpers"
 
 /** Regression tests for e2e/helpers/automationGuard.mjs. Everything runs against two throwaway local servers (an "app" origin and an
@@ -264,7 +265,7 @@ base.describe("automation guard: site functionality, Service Worker, Web Push an
 
 base.describe("automation guard: ad-hoc script helpers", () => {
   base("launchGuarded installs the guard before any page exists", async () => {
-    const { browser, context, guard } = await launchGuarded(chromium, { apiOrigins: [local.apiOrigin] })
+    const { browser, context, guard } = await launchGuarded(chromium, { launchOptions: { args: OFFLINE_BROWSER_ARGS }, apiOrigins: [local.apiOrigin] })
     try {
       const page = await context.newPage()
       await page.goto(local.appOrigin)
@@ -280,7 +281,7 @@ base.describe("automation guard: ad-hoc script helpers", () => {
 
   base("launchGuardedPersistent guards a persistent profile (headless Chromium)", async () => {
     const profile = mkdtempSync(path.join(tmpdir(), "yobi-guard-profile-"))
-    const { context, guard } = await launchGuardedPersistent(chromium, profile, { launchOptions: { headless: true }, apiOrigins: [local.apiOrigin] })
+    const { context, guard } = await launchGuardedPersistent(chromium, profile, { launchOptions: { headless: true, args: OFFLINE_BROWSER_ARGS }, apiOrigins: [local.apiOrigin] })
     try {
       const page = await context.newPage()
       await page.goto(local.appOrigin)
@@ -299,7 +300,7 @@ base.describe("automation guard: ad-hoc script helpers", () => {
   base("launchGuardedPersistent also guards real Chrome (channel: chrome), the CDP replacement for Web Push work", async () => {
     base.skip(!existsSync(chromePath), "Google Chrome is not installed at the default Windows path")
     const profile = mkdtempSync(path.join(tmpdir(), "yobi-guard-chrome-"))
-    const { context, guard } = await launchGuardedPersistent(chromium, profile, { launchOptions: { channel: "chrome", headless: true }, apiOrigins: [local.apiOrigin] })
+    const { context, guard } = await launchGuardedPersistent(chromium, profile, { launchOptions: { channel: "chrome", headless: true, args: OFFLINE_BROWSER_ARGS }, apiOrigins: [local.apiOrigin] })
     try {
       const page = await context.newPage()
       await page.goto(local.appOrigin)
