@@ -107,6 +107,10 @@ Then add `--execute --yes` instead of `--reconcile`. Run it while no backfill is
 | an ambiguous copy that you accepted | leaves it (`kept`) |
 | absent, or another value without this ledger's id | nothing to do |
 
+Video Master decides about the manifest. A manifest copy with this ledger's run id, where Video Master holds the same value **without** an id (for example the
+completion lifecycle confirmed it), keeps its date and loses only the stale id (`manifestRunIdsDropped`). Video Master is read again as each manifest copy is
+written; if such a confirmation appears (or disappears) during the run, the copy keeps its date, the run ends `PARTIAL`, and the next run decides afresh.
+
 **Resolving ambiguous values.** Check each listed video. For those that stay, write a JSON list of `{"videoId", "actualStartAt"}` (the entries of
 `unprovenVideos` in the report that you reviewed) and record it. This writes only the ledger; it deletes nothing. It is refused unless every listed value is
 ambiguous at that moment. A later copy of the recorded value carrying this ledger's run id is still removed.

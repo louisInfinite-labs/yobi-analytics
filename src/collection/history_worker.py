@@ -235,12 +235,12 @@ def collect_history_shard(
             # A retry skips rows already written (their last_checked_at is current), so only this can mirror them. The write error stays the one raised.
             if applied:
                 try:
-                    _patch_manifest_activity_states(manifest_store, shard=shard, updates=applied)
+                    _patch_manifest_activity_states(manifest_store, shard=shard, updates=applied, video_master_store=video_master_store)
                 except Exception as patch_error:  # noqa: BLE001 - reported, never allowed to replace the write error
                     print(f"Warning: shard {shard:02d}: the manifest patch after a failed write also failed: {patch_error}")
             raise
         if applied:
-            _patch_manifest_activity_states(manifest_store, shard=shard, updates=applied)
+            _patch_manifest_activity_states(manifest_store, shard=shard, updates=applied, video_master_store=video_master_store)
     return ShardCollectionResult(
         collection_date=collection_date,
         shard=shard,
@@ -648,30 +648,28 @@ def _write_scheduler_updates(
     is never silently replaced (see _put_livestream_update). A store without that conditional put (a test double implementing only get_video and
     upsert_videos) keeps the plain batch for everything: behaviour unchanged. No YouTube call is involved at any point.
 
-    With the writer switch off (actual_start_writes_enabled) every update goes out in that batch, as before F37. Switch this function on before any other
-    writer of starts (completion lifecycle, backfill) and off after them, so a start they write is always protected.
+    With the writer switch off (actual_start_writes_enabled) updates go out in that batch, as before F37, except a row carrying a backfill run id: the
+    completion lifecycle or the rollback can remove that id whatever this worker's own switch says, so it always takes the conditional put. Switch this
+    function on before any other writer of starts (completion lifecycle, backfill) and off after them, so a start they write is always protected.
     """
     applied = [] if applied is None else applied
-    if not actual_start_writes_enabled():
-        updates = [update for _existing, update in baselines]
-        if updates:
-            video_master_store.upsert_videos(updates)
-            applied.extend(updates)
-        return applied
-    require_conditional_write_support(video_master_store)
+    record_starts = actual_start_writes_enabled()
+    if record_starts:
+        require_conditional_write_support(video_master_store)
     guarded_put = getattr(video_master_store, "put_video_if_live_state_unchanged", None)
     plain: list[Video] = []
     guarded: list[tuple[Video, Video]] = []
     for existing, update in baselines:
-        if guarded_put is not None and _live_state_can_still_change(existing, update):
+        marked = existing.actual_start_backfill_run is not None
+        if guarded_put is not None and (marked or (record_starts and _live_state_can_still_change(existing, update))):
             guarded.append((existing, update))
         else:
             plain.append(update)
     if plain:
         video_master_store.upsert_videos(plain)
         applied.extend(plain)
-    reread = getattr(video_master_store, "get_video_consistent", None) or video_master_store.get_video
     for existing, update in guarded:
+        reread = getattr(video_master_store, "get_video_consistent", None) or video_master_store.get_video
         written = _put_livestream_update(existing, update, put=guarded_put, reread=reread, independent_starts=independent_starts)
         if written is not None:
             applied.append(written)
@@ -683,15 +681,21 @@ def _put_livestream_update(
 ) -> Video | None:
     """Conditionally put one livestream update; on a collision keep the other writer's live state and apply everything else.
 
-    `existing` is the row the update was built from. The put only lands if that row's liveStatus (and, when it had none, its absent actualStartAt) is
-    unchanged. If not, the item is re-read (strongly consistent) and the update is rebuilt on top of the stored live state: the stored status wins
-    (it is newer than this run's observation, which was made before the read) and a stored start is kept, while an observed start is still filled in.
+    `existing` is the row the update was built from. The put only lands if that row's liveStatus (and, when it had none, its absent actualStartAt, or when
+    it had one, its backfill run id) is unchanged. If not, the item is re-read (strongly consistent) and the update is rebuilt on top of the stored live
+    state: the stored status wins (it is newer than this run's observation, which was made before the read) and a stored start is kept with the run id
+    stored beside it (or none), while an observed start is still filled in.
     Returns the video as written, or None when it was left alone (item deleted meanwhile, or the collisions did not settle): last_checked_at then stays
     old, so the next observation applies it again.
     """
     baseline, candidate = existing, update
     for _ in range(_GUARDED_PUT_MAX_ATTEMPTS):
-        if put(candidate, expected_live_status=baseline.live_status, expected_has_actual_start=baseline.actual_start_at is not None):
+        if put(
+            candidate,
+            expected_live_status=baseline.live_status,
+            expected_has_actual_start=baseline.actual_start_at is not None,
+            expected_backfill_run=baseline.actual_start_backfill_run,
+        ):
             return candidate
         fresh = reread(update.video_id)
         if fresh is None:
@@ -706,16 +710,15 @@ def _put_livestream_update(
 def _on_top_of_stored_live_state(update: Video, stored: Video) -> Video:
     """`update` with the livestream status and start another writer stored in the meantime (a stored start is never replaced).
 
-    A start always travels with the backfill run that wrote it (or with none), so the rollback can still recognise it after this put."""
+    A start always travels with the backfill run stored beside it (or with none), so a removed run id is never written back. When no start is stored any
+    more, one the update took from a backfill-marked row goes too (the rollback removed it); a start this worker holds on its own is still filled in."""
+    if stored.actual_start_at:
+        update = replace(update, actual_start_at=stored.actual_start_at, actual_start_backfill_run=stored.actual_start_backfill_run)
+    elif update.actual_start_backfill_run is not None:
+        update = replace(update, actual_start_at=None, actual_start_backfill_run=None)
     if update.content_type != "live" or stored.content_type != "live":
         return update
-    start_from = stored if stored.actual_start_at else update
-    return replace(
-        update,
-        live_status=stored.live_status,
-        actual_start_at=start_from.actual_start_at,
-        actual_start_backfill_run=start_from.actual_start_backfill_run,
-    )
+    return replace(update, live_status=stored.live_status)
 
 
 def _persist_observed_starts_to_manifest(
@@ -759,8 +762,23 @@ def _persist_observed_starts_to_manifest(
         print(f"Warning: could not save {len(new_starts)} observed livestream start(s) on manifest shard {shard:02d} ahead of the history write: {exc}")
 
 
+def _manifest_start(entry: ManifestEntry, written: Video, reread) -> tuple[str | None, str | None]:
+    """(actualStartAt, backfill run id) the manifest entry should take from a written update.
+
+    As written, unless it carries a backfill run id: the completion lifecycle or the rollback can have removed that since the put, so then it is what Video
+    Master holds now. If that cannot be read, the entry keeps what it has: nothing is added and nothing is deleted."""
+    if written.actual_start_backfill_run is None:
+        return written.actual_start_at, None
+    try:
+        stored = reread(written.video_id)
+    except Exception as exc:  # noqa: BLE001 - the rest of the patch must still land, because a retry skips rows already written
+        print(f"Warning: {written.video_id!r}: its backfill run id could not be checked against Video Master ({exc}); the manifest's start is left as it was")
+        return entry.actual_start_at, entry.actual_start_backfill_run
+    return (None, None) if stored is None else (stored.actual_start_at, stored.actual_start_backfill_run)
+
+
 def _patch_manifest_activity_states(
-    manifest_store: TrackingManifestStore, *, shard: int, updates: list[Video]
+    manifest_store: TrackingManifestStore, *, shard: int, updates: list[Video], video_master_store: VideoMasterStore
 ) -> None:
     """Patch this shard's own manifest entries' activity_state (and
     content_type/live_status, when this observation set them) to match
@@ -804,23 +822,29 @@ def _patch_manifest_activity_states(
     inserted as a new entry here; only
     _patch_manifest_with_new_videos_if_configured ever adds a brand-new
     manifest entry.
+
+    A start carrying a backfill run id is checked against Video Master again on every attempt (see _manifest_start), so an id removed after the put is not
+    written here. A removal landing after that read can still leave the old id on the manifest; the rollback judges it against Video Master.
     """
     updates_by_video = {video.video_id: video for video in updates}
+    reread = getattr(video_master_store, "get_video_consistent", None) or video_master_store.get_video
 
     def _apply(entries: list[ManifestEntry]) -> list[ManifestEntry]:
-        return [
-            replace(
-                entry,
-                activity_state=updates_by_video[entry.video_id].activity_state,
-                content_type=updates_by_video[entry.video_id].content_type,
-                live_status=updates_by_video[entry.video_id].live_status,
-                actual_start_at=updates_by_video[entry.video_id].actual_start_at,
-                actual_start_backfill_run=updates_by_video[entry.video_id].actual_start_backfill_run,
-            )
-            if entry.video_id in updates_by_video
-            else entry
-            for entry in entries
-        ]
+        patched: list[ManifestEntry] = []
+        for entry in entries:
+            written = updates_by_video.get(entry.video_id)
+            if written is not None:
+                start, backfill_run = _manifest_start(entry, written, reread)
+                entry = replace(
+                    entry,
+                    activity_state=written.activity_state,
+                    content_type=written.content_type,
+                    live_status=written.live_status,
+                    actual_start_at=start,
+                    actual_start_backfill_run=backfill_run,
+                )
+            patched.append(entry)
+        return patched
 
     patch_shard(manifest_store, shard, _apply)
 

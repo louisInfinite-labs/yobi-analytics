@@ -205,14 +205,16 @@ def upsert_videos(videos: list[Video]) -> None:
 
 
 def put_video_if_live_state_unchanged(
-    video: Video, *, expected_live_status: str | None, expected_has_actual_start: bool
+    video: Video, *, expected_live_status: str | None, expected_has_actual_start: bool, expected_backfill_run: str | None = None
 ) -> bool:
     """Whole-item put of one livestream that only lands if no other writer touched its live state since the caller read it (F37 data integrity).
 
     The scheduler write-back replaces the whole item, while the completion lifecycle (`set_video_live_status`) and the start backfill
     (`set_video_actual_start`) write single attributes with targeted UpdateItems. When one of those lands between the worker's read and its put, an unconditional
     put silently erases it. This put is conditional on the item still existing, `liveStatus` still being what the caller read (absent when None) and, if the
-    caller read no `actualStartAt`, still having none. A stored start is never guarded: every writer fills it first-write-wins, so it cannot change once set.
+    caller read no `actualStartAt`, still having none. A stored start's value is not guarded (writers fill it first-write-wins), but the backfill run id beside it
+    can be removed (the lifecycle confirming that start, or the rollback), so a caller that read one passes it as `expected_backfill_run` and the put only
+    lands while that very id is still stored.
     Costs the same one write unit as the unconditional put it replaces; only a rejected write (rare) adds a re-read in the caller.
     Returns False when the condition rejects the write; raises VideoMasterError on any other failure.
     """
@@ -227,6 +229,10 @@ def put_video_if_live_state_unchanged(
     if not expected_has_actual_start:
         names["#actualStartAt"] = "actualStartAt"
         condition += " AND attribute_not_exists(#actualStartAt)"
+    if expected_backfill_run is not None:
+        names["#run"] = ACTUAL_START_BACKFILL_RUN_ATTR
+        values[":run"] = expected_backfill_run
+        condition += " AND #run = :run"
     table = _resource().Table(VIDEO_MASTER_TABLE)
     kwargs: dict[str, Any] = {"Item": item, "ConditionExpression": condition, "ExpressionAttributeNames": names}
     if values:

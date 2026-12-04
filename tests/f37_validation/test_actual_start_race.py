@@ -10,11 +10,16 @@ rejected put re-reads the item and rebuilds the update on top of what the other 
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from moto import mock_aws
 
+from scripts.backfill.rollback_video_actual_start import remove_actual_start
 from stores import dynamodb_store
+from stores.history_store import shard_for_video
 from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
+from tracking.tracking_manifest import S3TrackingManifestStore, patch_shard
 from tracking.video_master import Video
 
 pytestmark = [pytest.mark.usefixtures("actual_start_writes_on", "frozen_clock")]  # these test what the writers store with the F37 switch on
@@ -60,11 +65,12 @@ class _GuardedMaster(_LegacyMaster):
         super().__init__(video_id, between)
         self._on_put, self.guarded_puts, self.rereads = on_put, 0, 0
 
-    def put_video_if_live_state_unchanged(self, video, *, expected_live_status, expected_has_actual_start):
+    def put_video_if_live_state_unchanged(self, video, **expected):
+        """The real conditional put, counted, preceded by `on_put`."""
         self.guarded_puts += 1
         if self._on_put:
             self._on_put(self.guarded_puts)
-        return dynamodb_store.put_video_if_live_state_unchanged(video, expected_live_status=expected_live_status, expected_has_actual_start=expected_has_actual_start)
+        return dynamodb_store.put_video_if_live_state_unchanged(video, **expected)
 
     def get_video_consistent(self, video_id):
         self.rereads += 1
@@ -236,8 +242,8 @@ def test_an_item_deleted_in_the_window_is_not_resurrected(world, monkeypatch):
 
 
 def test_a_finished_and_started_stream_and_every_non_stream_keep_the_single_batched_put(world, monkeypatch):
-    """Nothing can write a completed+started stream any more, and uploads never have a livestream writer: both stay on the ordinary batch (no extra
-    request, no extra read)."""
+    """A completed+started stream with no backfill run id has nothing left for another writer to change, and uploads never have a livestream writer:
+    both stay on the ordinary batch (no extra request, no extra read)."""
     dynamodb_store.upsert_videos([_stream(live_status="completed", actual_start_at=START)])
     publish_manifest_from_master(world)
     master = _GuardedMaster("ls-race", lambda: None)
@@ -266,3 +272,98 @@ def test_a_batch_mixes_the_two_write_paths_without_losing_either(world, monkeypa
 
     assert (dynamodb_store.get_video("ls-race").live_status, dynamodb_store.get_video("ls-race").actual_start_at) == ("completed", START)
     assert dynamodb_store.get_video("up-2").snapshot_count == 1
+
+
+def _backfilled_stream(world):
+    """A completed stream whose start the backfill wrote: Video Master and the manifest both hold it with the run id."""
+    dynamodb_store.upsert_videos([_stream(live_status="completed")])
+    assert dynamodb_store.set_video_actual_start("ls-race", START, "run-1")
+    publish_manifest_from_master(world)
+
+
+def _stored_copies(world):
+    """(start, backfill run id) as Video Master holds it, then as the manifest does."""
+    video = dynamodb_store.get_video("ls-race")
+    entry = {e.video_id: e for e in S3TrackingManifestStore(BUCKET, s3_client=world).read_shard(shard_for_video("ls-race"))}["ls-race"]
+    return (video.actual_start_at, video.actual_start_backfill_run), (entry.actual_start_at, entry.actual_start_backfill_run)
+
+
+@pytest.mark.parametrize("worker_switch", ["true", "false"])
+def test_a_backfill_run_id_the_lifecycle_removed_inside_the_window_is_not_restored(world, monkeypatch, worker_switch):
+    """Backfill writes start + run id, the worker reads, the lifecycle confirms the start and drops the id, the worker writes: the id stays gone."""
+    _backfilled_stream(world)
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", worker_switch)  # the history worker's own switch; the lifecycle's write does not depend on it here
+    master = _GuardedMaster("ls-race", _lifecycle_completes())
+
+    _observe(world, monkeypatch, master, live_status="completed")
+
+    assert _stored_copies(world) == ((START, None), (START, None))
+    after = dynamodb_store.get_video("ls-race")
+    assert (after.live_status, after.title, after.topic, after.snapshot_count) == ("completed", "t", "chatting", 1)  # the update itself still landed
+    assert (master.guarded_puts, master.rereads, master.upsert_calls) == (2, 1, [])  # rejected once, re-read, written; never batched
+
+
+@pytest.mark.parametrize("worker_switch", ["true", "false"])
+def test_an_untouched_backfilled_stream_keeps_its_run_id_through_one_guarded_put(world, monkeypatch, worker_switch):
+    """Control: with no competing write the proof of ownership survives, at the cost of one conditional put and one read before the manifest write."""
+    _backfilled_stream(world)
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", worker_switch)
+    master = _GuardedMaster("ls-race", lambda: None)
+
+    _observe(world, monkeypatch, master, live_status="completed")
+
+    assert _stored_copies(world) == ((START, "run-1"), (START, "run-1"))
+    assert dynamodb_store.get_video("ls-race").snapshot_count == 1
+    assert (master.guarded_puts, master.rereads, master.upsert_calls) == (1, 1, [])
+
+
+@pytest.mark.parametrize("worker_switch", ["true", "false"])
+def test_a_backfilled_start_the_rollback_removed_inside_the_window_is_not_written_back(world, monkeypatch, worker_switch):
+    """The rollback removes start and run id together: the rebuilt update must not bring either back from the worker's stale read."""
+    _backfilled_stream(world)
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", worker_switch)
+    removed: list[bool] = []
+    master = _GuardedMaster("ls-race", lambda: removed.append(remove_actual_start("ls-race", START, "run-1")))
+
+    _observe(world, monkeypatch, master, live_status="completed")
+
+    assert removed == [True]
+    assert _stored_copies(world) == ((None, None), (None, None))
+    assert dynamodb_store.get_video("ls-race").snapshot_count == 1
+
+
+def test_a_start_stored_inside_the_window_is_kept_when_the_observation_says_upload(world, monkeypatch):
+    """The rebuilt update after a rejected put keeps a stored start even when this run's observation no longer calls the video a livestream."""
+    dynamodb_store.upsert_videos([_stream(live_status="completed")])
+    publish_manifest_from_master(world)
+    master = _GuardedMaster("ls-race", _lifecycle_completes())
+
+    _observe(world, monkeypatch, master, content_type="upload", live_status=None)
+
+    after = dynamodb_store.get_video("ls-race")
+    assert (after.content_type, after.live_status, after.snapshot_count) == ("upload", None, 1)  # the observation still wins on classification
+    assert _stored_copies(world) == ((START, None), (START, None))
+    assert (master.guarded_puts, master.rereads) == (2, 1)
+
+
+@pytest.mark.parametrize("worker_switch", ["true", "false"])
+def test_a_run_id_that_cannot_be_checked_leaves_the_manifest_s_start_as_it_was(world, monkeypatch, capsys, worker_switch):
+    """The re-read before the manifest write fails: the start fields are left alone (nothing added, nothing deleted) and the rest is still mirrored."""
+    _backfilled_stream(world)
+    monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", worker_switch)
+    patch_shard(S3TrackingManifestStore(BUCKET, s3_client=world), shard_for_video("ls-race"),
+                lambda entries: [replace(entry, actual_start_at=None, actual_start_backfill_run=None, activity_state="Cold") for entry in entries])
+
+    class _CannotReRead(_GuardedMaster):
+        """The consistent read is refused."""
+
+        def get_video_consistent(self, video_id):
+            """Fail."""
+            raise RuntimeError("throttled")
+
+    _observe(world, monkeypatch, _CannotReRead("ls-race", lambda: None), live_status="completed")
+
+    entry = {e.video_id: e for e in S3TrackingManifestStore(BUCKET, s3_client=world).read_shard(shard_for_video("ls-race"))}["ls-race"]
+    assert (entry.actual_start_at, entry.actual_start_backfill_run) == (None, None)
+    assert entry.activity_state == dynamodb_store.get_video("ls-race").activity_state
+    assert "could not be checked" in capsys.readouterr().out

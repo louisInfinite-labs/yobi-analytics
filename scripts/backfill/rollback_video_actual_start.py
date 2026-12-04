@@ -18,6 +18,11 @@ Each (videoId, value) is looked at in two places, Video Master (strongly consist
 | an ambiguous copy that an operator accepted with --accept-kept | left (`kept`) |
 | absent, or another value without this ledger's id | nothing to do |
 
+Video Master decides about the manifest. Where the manifest holds the value with a run id of this ledger but Video Master holds that value without any id,
+someone else stands behind the date now: the manifest keeps it and only the stale id is dropped. Video Master is read again as each manifest copy is
+written, and once more after a copy is cleared. Where such a confirmation appeared (or disappeared) meanwhile, the copy is left (or put back) with its
+date, counted as failed, and decided afresh by the next run.
+
 Ambiguous copies are resolved by a person: check them, then list the ones that stay in a file and record that with --accept-kept. Nothing is deleted by
 that; a copy with the recorded value and this ledger's run id is still removed by --execute whatever was accepted.
 
@@ -112,6 +117,12 @@ class Decision:
     clear_manifest: bool = False
     settled: bool = False  # record "rolledBack" once the changes are made
     ambiguous: tuple[str, ...] = ()  # "videoMaster" / "manifest": copies of the value whose writer cannot be established
+    drop_manifest_run: bool = False  # the manifest keeps the date and loses only a stale run id
+
+    @property
+    def changes_stored_data(self) -> bool:
+        """Whether --execute would write anything for this entry."""
+        return self.remove_master or self.clear_manifest or self.drop_manifest_run
 
 
 def planned_entries(ledger_path: Path) -> list[LedgerEntry]:
@@ -171,10 +182,19 @@ def _ownership(entry: LedgerEntry, copy: StoredStart) -> str:
     return "owned" if copy.run_id in entry.run_ids else "other"
 
 
+def _manifest_change(value: str, master: StoredStart) -> str:
+    """What may happen to a manifest copy holding `value` with a run id of this ledger, given what Video Master holds: "dropRunId" when it holds that very
+    value without a run id (the date stays, only the stale id goes), otherwise "clear". That includes this ledger's own copy stored again by a late
+    whole-item write: nobody else stands behind it, and --verify finds the Video Master copy."""
+    return "dropRunId" if master.value == value and master.run_id is None else "clear"
+
+
 def decide(entry: LedgerEntry, master: StoredStart, manifest: StoredStart) -> Decision:
     """The table in this module's docstring, as one pure function."""
     kinds = {"videoMaster": _ownership(entry, master), "manifest": _ownership(entry, manifest)}
-    remove_master, clear_manifest = kinds["videoMaster"] == "owned", kinds["manifest"] == "owned"
+    remove_master = kinds["videoMaster"] == "owned"
+    drop_run = kinds["manifest"] == "owned" and kinds["videoMaster"] == "unmarked"
+    clear_manifest = kinds["manifest"] == "owned" and not drop_run
     unmarked = tuple(place for place, kind in kinds.items() if kind == "unmarked")
     changed = tuple(place for place, kind in kinds.items() if kind == "changed")
     ambiguous = () if entry.kept else changed + (() if entry.never_written else unmarked)
@@ -192,8 +212,53 @@ def decide(entry: LedgerEntry, master: StoredStart, manifest: StoredStart) -> De
         outcome = "alreadyRolledBack"
     else:
         outcome = "alreadyGone" if entry.state in ("written", STATE_REMOVING) else "notLanded"
-    settled = not ambiguous and (changes or not rolled_back)
-    return Decision(outcome, remove_master, clear_manifest, settled, ambiguous)
+    settled = not ambiguous and (changes or drop_run or not rolled_back)
+    return Decision(outcome, remove_master, clear_manifest, settled, ambiguous, drop_run)
+
+
+def _patch_manifest_copies(
+    manifest_store: Any, shard: int, planned: dict[str, list[tuple[str, frozenset[str], str]]], *, read: Callable[[str], StoredStart],
+    patch: Callable[..., Any], read_pacer: Pacer | None,
+) -> tuple[dict[str, str], set[str]]:
+    """Make one shard's planned manifest changes, each only if Video Master still calls for it as the copy is replaced.
+
+    Returns (videoId -> the change made, videoIds whose cleared date had to be put back). A video missing from the first was left alone. Raises when the
+    shard or Video Master cannot be read or written."""
+    applied: dict[str, str] = {}
+    cleared: dict[str, str] = {}  # videoId -> the date removed from the manifest
+
+    def look(video_id: str) -> StoredStart:
+        """Video Master's copy now, paced."""
+        if read_pacer is not None:
+            read_pacer.wait()
+        return read(video_id)
+
+    def apply(current: list[ManifestEntry]) -> list[ManifestEntry]:
+        """The shard's entries with the changes made; both ownership and Video Master are checked again on the entries being replaced."""
+        applied.clear()
+        cleared.clear()
+        result = []
+        for item in current:
+            for value, run_ids, change in planned.get(item.video_id, ()):
+                if item.actual_start_at != value or item.actual_start_backfill_run not in run_ids:
+                    continue
+                if _manifest_change(value, look(item.video_id)) != change:
+                    continue  # Video Master changed after the decision: this copy is left as it is
+                applied[item.video_id] = change
+                if change == "clear":
+                    cleared[item.video_id] = value
+                item = replace(item, actual_start_at=value if change == "dropRunId" else None, actual_start_backfill_run=None)
+            result.append(item)
+        return result
+
+    patch(manifest_store, shard, apply)
+    # Video Master and the manifest cannot be written together: a writer can confirm a date between the look above and the shard write landing.
+    confirmed = {video_id: value for video_id, value in cleared.items() if _manifest_change(value, look(video_id)) == "dropRunId"}
+    if confirmed:
+        patch(manifest_store, shard, lambda current: [
+            replace(item, actual_start_at=confirmed[item.video_id]) if item.video_id in confirmed and item.actual_start_at is None else item
+            for item in current])
+    return applied, set(confirmed)
 
 
 def run_rollback(
@@ -219,7 +284,7 @@ def run_rollback(
     outcomes: Counter[str] = Counter()
     unproven: list[dict[str, str]] = []
     summary: dict[str, Any] = {"planned": sum(map(len, by_shard.values())), "failed": 0, "manifestFailed": 0,
-                               "manifestShardsPatched": 0, "manifestEntriesCleared": 0, "pendingChanges": 0}
+                               "manifestShardsPatched": 0, "manifestEntriesCleared": 0, "manifestRunIdsDropped": 0, "pendingChanges": 0}
 
     def failed(video_id: str, what: str, exc: Exception | None = None) -> None:
         """Report one video's failed step and count it."""
@@ -252,12 +317,12 @@ def run_rollback(
                                  "storedValue": (stored if in_master else copy).value, "storedIn": "videoMaster" if in_master else "manifestOnly"})
         if not execute:
             outcomes.update(decision.outcome for _entry, _stored, decision in decided)
-            summary["pendingChanges"] += sum(d.remove_master or d.clear_manifest for _entry, _stored, d in decided)
+            summary["pendingChanges"] += sum(d.changes_stored_data for _entry, _stored, d in decided)
             continue
         if ledger is not None:  # recorded BEFORE the changes: a stopped run still knows these are its own to finish
             ledger.append({"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": STATE_REMOVING}
                           for e, _stored, d in decided if d.remove_master or d.clear_manifest)
-        clear: dict[str, list[tuple[str, frozenset[str]]]] = {}
+        planned: dict[str, list[tuple[str, frozenset[str], str]]] = {}  # videoId -> (value, this ledger's run ids, change)
         done: list[LedgerEntry] = []
         for entry, stored, decision in decided:
             if decision.remove_master:
@@ -271,35 +336,24 @@ def run_rollback(
                     failed(entry.video_id, "removal", exc)
                     continue
             outcomes[decision.outcome] += 1
-            if decision.clear_manifest:
-                clear.setdefault(entry.video_id, []).append((entry.actual_start_at, entry.run_ids))
+            if decision.clear_manifest or decision.drop_manifest_run:
+                planned.setdefault(entry.video_id, []).append((entry.actual_start_at, entry.run_ids, "clear" if decision.clear_manifest else "dropRunId"))
             if decision.settled:
                 done.append(entry)
-        if clear:
-            cleared: set[str] = set()
-
-            def apply(current: list[ManifestEntry], clear: dict[str, list] = clear, cleared: set[str] = cleared) -> list[ManifestEntry]:
-                """The shard's entries without this ledger's own copies; ownership is checked again on the entries being replaced."""
-                cleared.clear()
-                result = []
-                for item in current:
-                    if any(item.actual_start_at == value and item.actual_start_backfill_run in runs for value, runs in clear.get(item.video_id, ())):
-                        cleared.add(item.video_id)
-                        item = replace(item, actual_start_at=None, actual_start_backfill_run=None)
-                    result.append(item)
-                return result
-
+        if planned:
             try:
-                patch(manifest_store, shard, apply)
+                applied, put_back = _patch_manifest_copies(manifest_store, shard, planned, read=read, patch=patch, read_pacer=read_pacer)
                 summary["manifestShardsPatched"] += 1
-                summary["manifestEntriesCleared"] += len(cleared)
-                for video_id in sorted(set(clear) - cleared):
-                    failed(video_id, "manifest clear")
-                done = [entry for entry in done if entry.video_id not in set(clear) - cleared]
-            except Exception as exc:  # Video Master is done; the entries stay "removing" so the next run clears the manifest
+                summary["manifestEntriesCleared"] += sum(change == "clear" for video_id, change in applied.items() if video_id not in put_back)
+                summary["manifestRunIdsDropped"] += sum(change == "dropRunId" for change in applied.values())
+                conflicts = (set(planned) - set(applied)) | put_back
+                for video_id in sorted(conflicts):
+                    failed(video_id, "manifest change")
+                done = [entry for entry in done if entry.video_id not in conflicts]
+            except Exception as exc:  # Video Master is done; the entries stay unsettled so the next run finishes the manifest
                 print(f"manifest patch failed for shard {shard:02d}: {type(exc).__name__}", file=sys.stderr)
-                summary["manifestFailed"] += len(clear)
-                done = [entry for entry in done if entry.video_id not in clear]
+                summary["manifestFailed"] += len(planned)
+                done = [entry for entry in done if entry.video_id not in planned]
         if ledger is not None:
             ledger.append({"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": STATE_ROLLED_BACK} for e in done)
 
@@ -524,7 +578,7 @@ def _run(args: argparse.Namespace, ledger_path: Path, bucket_name: str, *, accep
     print(f"\nRESULT: {summary['status']}")
     for reason in summary.get("notVerifiedReasons", ()):
         print(f"  - {reason}")
-    if args.execute and (summary["removed"] or summary["manifestEntriesCleared"]):
+    if args.execute and (summary["removed"] or summary["manifestEntriesCleared"] or summary["manifestRunIdsDropped"]):
         print(NOT_FINAL_NOTE)
     return 0 if clean and report_written else 1  # the run is over; a lost report makes it exit 1
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import types
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from botocore.exceptions import ReadTimeoutError
@@ -19,7 +20,8 @@ from tests.f37_validation.pipeline_env import BUCKET, publish_manifest_from_mast
 from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa: F401  (the fixture and its helpers)
     IDS, RAW_START, START, _backfill, _everything, _items, _manifest, _rollback, _store, _youtube, world,
 )
-from tracking.tracking_manifest import ManifestEntry, deserialize_manifest, patch_shard, publish_tracking_manifest, serialize_manifest
+from tracking.tracking_manifest import ManifestEntry, S3TrackingManifestStore, deserialize_manifest, patch_shard, publish_tracking_manifest, serialize_manifest
+from tracking.tracking_schedule import is_due_today
 
 pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
 
@@ -525,3 +527,238 @@ def test_a_value_changed_beside_this_ledger_s_run_id_is_preserved_and_blocks_ver
 
     assert _accept(tmp_path, TARGET) == 0 and _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
     assert _items()[TARGET]["actualStartAt"] == changed
+
+
+# --- the manifest's run id is only as good as what Video Master holds now ----------------------------------------------------------------------
+
+NO_START = {k: v for k, v in OBSERVED.items() if k != "actualStartTime"}  # the worker observes nothing of its own about the start
+
+
+def _copy(world) -> tuple[str | None, str | None]:
+    """The manifest's (start, backfill run id) for TARGET."""
+    return _entries(world).actual_start_at, _entries(world).actual_start_backfill_run
+
+
+def _confirm() -> None:
+    """The completion lifecycle independently reports the start the backfill stored."""
+    assert dynamodb_store.set_video_live_status(TARGET, "completed", START)
+
+
+def _worker_run(world, monkeypatch, switch, moment: str, action) -> None:
+    """One real history worker run with `action` fired once at `moment` of TARGET's write: just before or just after its Video Master put, straight after
+    the read of Video Master made for the manifest patch, or inside the manifest write that follows."""
+    if switch:
+        monkeypatch.setenv("YOBI_ACTUAL_START_WRITES", switch)
+    else:
+        monkeypatch.delenv("YOBI_ACTUAL_START_WRITES", raising=False)
+    pending = [action]
+    store = types.SimpleNamespace(**{name: getattr(dynamodb_store, name) for name in dir(dynamodb_store) if not name.startswith("__")})
+
+    def put(video, **expected):
+        """The real conditional put, with the other writer beside it."""
+        if video.video_id == TARGET and moment == "before_worker_write" and pending:
+            pending.pop()()
+        landed = dynamodb_store.put_video_if_live_state_unchanged(video, **expected)
+        if video.video_id == TARGET and moment == "after_worker_write" and landed and pending:
+            pending.pop()()
+        return landed
+
+    store.put_video_if_live_state_unchanged = put
+
+    def final_read(video_id):
+        """The real strongly consistent read, with the other writer straight after it. Without a rejected put, TARGET's only one is the manifest patch's."""
+        stored = dynamodb_store.get_video_consistent(video_id)
+        if video_id == TARGET and moment == "after_final_read" and pending:
+            pending.pop()()
+        return stored
+
+    store.get_video_consistent = final_read
+    real_write = S3TrackingManifestStore.write_shard_if_version
+
+    def write(self, shard, entries, *, version):
+        """The real conditional shard write, with the other writer just ahead of it."""
+        if shard == shard_for_video(TARGET) and moment == "during_manifest_write" and pending:
+            pending.pop()()
+        return real_write(self, shard, entries, version=version)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(S3TrackingManifestStore, "write_shard_if_version", write)
+        run_daily_shards(world, patched, {TARGET: NO_START}, yesterday_in_tokyo(), video_master_store=store)
+    assert not pending, "the other writer never ran"
+
+
+@pytest.mark.parametrize("switch", ["true", None])
+@pytest.mark.parametrize("moment", ["before_worker_write", "after_worker_write", "during_manifest_write"])
+def test_a_date_the_lifecycle_confirmed_around_the_worker_s_writes_survives_the_rollback(world, tmp_path, monkeypatch, switch, moment):
+    """Up to its last look at Video Master the worker mirrors the removal itself. A removal after that leaves a stale id on the manifest, which the
+    rollback must read as stale: it keeps the date, drops the id and lists the video for review."""
+    _backfill(world, tmp_path)
+    run = _items()[TARGET]["actualStartBackfillRun"]
+
+    _worker_run(world, monkeypatch, switch, moment, _confirm)
+
+    assert _unmarked()
+    assert _copy(world) == (START, run if moment == "during_manifest_write" else None)
+    if moment == "during_manifest_write":  # the id is stale on the manifest only: the rollback drops it, keeps the date and asks for a review
+        assert _run(tmp_path, "--execute", "--yes") == 1
+        assert _unmarked() and _copy(world) == (START, None)
+    _assert_preserved_and_ambiguous(world, tmp_path)
+    assert all(_items()[v].get("actualStartAt") is None and _entries(world, v).actual_start_at is None for v in IDS[1:])
+
+
+@pytest.mark.parametrize("switch", ["true", None])
+@pytest.mark.parametrize("moment", ["before_worker_write", "after_worker_write", "during_manifest_write"])
+def test_a_rollback_around_the_worker_s_writes_is_not_undone_by_the_worker(world, tmp_path, monkeypatch, switch, moment):
+    """No lifecycle confirmation: the backfill's value goes, and the worker's own writes never bring it or its run id back."""
+    _backfill(world, tmp_path)
+    codes: list[int] = []
+
+    _worker_run(world, monkeypatch, switch, moment, lambda: codes.append(_run(tmp_path, "--execute", "--yes")))
+
+    assert codes == [0]
+    assert all(_items()[v].get("actualStartAt") is None and "actualStartBackfillRun" not in _items()[v] for v in IDS)
+    assert all(_entries(world, v).actual_start_at is None and _entries(world, v).actual_start_backfill_run is None for v in IDS)
+    assert _run(tmp_path, "--verify") == 0
+
+
+@pytest.mark.parametrize("switch", ["true", None])
+def test_an_unconfirmed_backfill_value_the_worker_has_rewritten_is_still_rolled_back(world, tmp_path, monkeypatch, switch):
+    """Control: no other writer. The proof survives the worker's writes and both copies are removed."""
+    _backfill(world, tmp_path)
+
+    _worker_run(world, monkeypatch, switch, "after_worker_write", lambda: None)
+
+    assert _copy(world) == (START, _items()[TARGET]["actualStartBackfillRun"])
+    assert _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+    assert _items()[TARGET].get("actualStartAt") is None and _copy(world) == (None, None)
+
+
+def test_a_confirmed_date_keeps_its_manifest_copy_and_loses_only_the_stale_run_id(world, tmp_path, capsys):
+    """The manifest still carries the backfill's id for a date Video Master now holds on the lifecycle's authority. --reconcile writes nothing;
+    --execute keeps the date."""
+    _backfill(world, tmp_path)
+    run = _items()[TARGET]["actualStartBackfillRun"]
+    _confirm()
+    before = _everything(world)
+
+    assert _run(tmp_path, "--reconcile") == 1 and _everything(world) == before and _copy(world) == (START, run)
+    capsys.readouterr()
+    assert _run(tmp_path, "--execute", "--yes") == 1
+    assert "manifestRunIdsDropped: 1" in capsys.readouterr().out
+    assert _unmarked() and _copy(world) == (START, None)
+    _assert_preserved_and_ambiguous(world, tmp_path)
+
+
+@pytest.mark.parametrize("moment", ["after_read", "after_removal", "during_manifest_write"])
+def test_a_confirmation_landing_inside_the_rollback_stops_it_for_that_video_and_keeps_the_date(world, tmp_path, capsys, moment):
+    """The lifecycle confirms while the rollback is between its read, its removal and its manifest write: the date stays in both places, the conflict is
+    reported, and the next run settles the stale metadata without removing anything."""
+    _backfill(world, tmp_path)
+    pending = [_confirm]
+
+    def read(video_id):
+        """Read, then the confirmation."""
+        stored = rollback.read_start(video_id)
+        if video_id == TARGET and moment == "after_read" and pending:
+            pending.pop()()
+        return stored
+
+    def remove(video_id, value, run_id):
+        """Remove, then the confirmation."""
+        removed = rollback.remove_actual_start(video_id, value, run_id)
+        if video_id == TARGET and moment == "after_removal" and pending:
+            pending.pop()()
+        return removed
+
+    def patch(store, shard, apply):
+        """The confirmation lands after the entries were decided and before the shard is written."""
+
+        def late(entries):
+            """Decide, then the confirmation."""
+            result = apply(entries)
+            if shard == shard_for_video(TARGET) and moment == "during_manifest_write" and pending:
+                pending.pop()()
+            return result
+
+        return patch_shard(store, shard, late)
+
+    first = _rollback(world, tmp_path, read=read, remove=remove, patch=patch)
+
+    assert not pending
+    assert first["status"] == rollback.STATUS_PARTIAL and first["failed"] == 1
+    assert TARGET in capsys.readouterr().err
+    assert _unmarked() and _entries(world).actual_start_at == START
+    assert _run(tmp_path, "--execute", "--yes") == 1
+    assert _unmarked() and _copy(world) == (START, None)
+    assert all(_items()[v].get("actualStartAt") is None and _entries(world, v).actual_start_at is None for v in IDS[1:])
+    _assert_preserved_and_ambiguous(world, tmp_path)
+
+
+def test_an_unreadable_video_master_at_the_manifest_write_clears_nothing(world, tmp_path):
+    """Without a current look at Video Master no manifest copy of that shard is touched; the next run finishes the rollback."""
+    _backfill(world, tmp_path)
+    reads: list[str] = []
+
+    def read(video_id):
+        """Answer the deciding read, fail the one made at the manifest write."""
+        reads.append(video_id)
+        if video_id == TARGET and reads.count(TARGET) > 1:
+            raise RuntimeError("throttled")
+        return rollback.read_start(video_id)
+
+    first = _rollback(world, tmp_path, read=read)
+
+    assert first["status"] == rollback.STATUS_PARTIAL and first["manifestFailed"] >= 1
+    assert _entries(world).actual_start_at == START
+    assert _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+    assert _entries(world).actual_start_at is None
+
+
+@pytest.mark.parametrize("switch", ["true", None])
+@pytest.mark.parametrize("afterwards", ["rollback_again", "lifecycle_confirms", "next_observation"])
+def test_a_stale_copy_the_worker_writes_after_a_rollback_is_caught_by_verify_and_never_taken_as_a_start(
+    world, tmp_path, monkeypatch, capsys, switch, afterwards
+):
+    """The rollback removes the value after the worker's last read of Video Master, and the manifest lacked the copy: the rollback has no reason to write
+    that shard, so nothing rejects the worker's write. The stale date and run id land after a rollback run that ended clean. Video Master stays empty,
+    --verify refuses, and neither the rollback, nor a later confirmation, nor the next observation is misled by the copy."""
+    _backfill(world, tmp_path)
+    run = _items()[TARGET]["actualStartBackfillRun"]
+    for video_id in IDS:
+        if shard_for_video(video_id) == shard_for_video(TARGET):
+            _set_manifest(world, video_id, None, None)  # the backfill's mirror never reached this shard
+    codes: list[int] = []
+
+    def roll_back():
+        """The whole rollback, between the worker's last read and its manifest write."""
+        assert _items()[TARGET]["actualStartBackfillRun"] == run and _copy(world) == (None, None)
+        codes.append(_run(tmp_path, "--execute", "--yes"))
+        assert "actualStartAt" not in _items()[TARGET]
+
+    _worker_run(world, monkeypatch, switch, "after_final_read", roll_back)
+
+    assert codes == [0]  # that run cannot see a write that has not happened yet
+    assert "actualStartAt" not in _items()[TARGET] and "actualStartBackfillRun" not in _items()[TARGET]
+    assert _copy(world) == (START, run)  # the stale copy did land
+    capsys.readouterr()
+    before = _everything(world)
+    assert _run(tmp_path, "--verify") == 1 and "NOT VERIFIED" in capsys.readouterr().out
+    assert _everything(world) == before
+
+    if afterwards == "lifecycle_confirms":  # an independent confirmation now stands behind the date: only the stale id goes
+        _confirm()
+        assert _run(tmp_path, "--execute", "--yes") == 1
+        assert _unmarked() and _copy(world) == (START, None)
+        _assert_preserved_and_ambiguous(world, tmp_path)
+        return
+    if afterwards == "next_observation":  # Video Master is what the next write starts from: the copy is replaced, never read back as a start
+        stored = dynamodb_store.get_video(TARGET)
+        due = next(day for day in (yesterday_in_tokyo() + timedelta(days=n) for n in range(1, 40))
+                   if is_due_today(TARGET, stored.published_at, stored.activity_state, day))
+        run_daily_shards(world, monkeypatch, {TARGET: NO_START}, due)
+        assert dynamodb_store.get_video(TARGET).last_checked_at.startswith(due.isoformat())  # it really was observed
+    else:
+        assert _run(tmp_path, "--execute", "--yes") == 0
+    assert "actualStartAt" not in _items()[TARGET] and "actualStartBackfillRun" not in _items()[TARGET]
+    assert _copy(world) == (None, None) and _run(tmp_path, "--verify") == 0
+    assert all(_items()[v].get("actualStartAt") is None and _entries(world, v).actual_start_at is None for v in IDS[1:])
