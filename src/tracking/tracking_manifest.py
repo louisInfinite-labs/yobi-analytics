@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import io
 import os
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Callable, Protocol
 
@@ -16,6 +17,12 @@ from tracking.video_master import VALID_ACTIVITY_STATES, VALID_CONTENT_TYPES, VA
 from tracking.video_topics import TOPIC_IDS
 
 MANIFEST_PREFIX = "catalog/current"
+# Parquet schema metadata key holding a value unique to one serialization (see serialize_manifest). Readers ignore it.
+_WRITE_ID_KEY = b"yobiWriteId"
+
+# S3 refuses a conditional write that lost a race with 412 PreconditionFailed, or with 409 ConditionalRequestConflict while another request on the
+# same key is still in flight. Both mean "read the object again, then decide" -- never "write the same payload again".
+S3_CONDITIONAL_WRITE_CONFLICT_CODES = frozenset({"PreconditionFailed", "412", "ConditionalRequestConflict", "409"})
 
 
 class TrackingManifestError(RuntimeError):
@@ -97,6 +104,12 @@ class ManifestEntry:
     # optional/nullable precedent -- None means "not applicable (an upload)
     # or not yet known", never a guessed lifecycle stage.
     live_status: str | None = None
+    # F37: mirrors Video.actual_start_at (a started livestream's real start). Same optional/nullable precedent: a manifest object written
+    # before this field existed reads None, meaning "not known yet", never a guess from published_at.
+    actual_start_at: str | None = None
+    # F37: mirrors Video.actual_start_backfill_run, the proof that this copy came from that backfill run's own write. None for every other copy (an
+    # observation a writer saved, or one mirrored by code that predates this field): the rollback never removes such a copy.
+    actual_start_backfill_run: str | None = None
 
 
 class TrackingManifestStore(Protocol):
@@ -121,6 +134,10 @@ class TrackingManifestStore(Protocol):
         ManifestConflictError -- never silently overwrites -- if another writer
         already created or changed this shard since `version` was read."""
 
+    def read_shard_version(self, shard: int) -> str | None:
+        """The shard's current version token without reading its content (so a
+        corrupt shard can still be replaced), or None if it does not exist."""
+
 
 def manifest_key(shard: int) -> str:
     _validate_shard(shard)
@@ -139,6 +156,12 @@ def partition_manifest(entries: list[ManifestEntry]) -> dict[int, list[ManifestE
 
 
 def serialize_manifest(entries: list[ManifestEntry]) -> bytes:
+    """Parquet bytes for one shard, different on every call.
+
+    The store's version token is derived from the content, so two writes of the same entries would otherwise share one version and a writer that read
+    before the second could not be told apart. Every write must move the version: the F37 rollback relies on its own write rejecting every writer
+    that read the shard before it, whether or not any entry changed.
+    """
     pa, parquet = _pyarrow()
     for entry in entries:
         _validate_entry(entry)
@@ -155,8 +178,11 @@ def serialize_manifest(entries: list[ManifestEntry]) -> bytes:
             "thumbnailUrl": pa.array([entry.thumbnail_url for entry in entries], type=pa.string()),
             "contentType": pa.array([entry.content_type for entry in entries], type=pa.string()),
             "liveStatus": pa.array([entry.live_status for entry in entries], type=pa.string()),
+            "actualStartAt": pa.array([entry.actual_start_at for entry in entries], type=pa.string()),
+            "actualStartBackfillRun": pa.array([entry.actual_start_backfill_run for entry in entries], type=pa.string()),
         }
     )
+    table = table.replace_schema_metadata({_WRITE_ID_KEY: uuid.uuid4().hex.encode("ascii")})
     output = io.BytesIO()
     parquet.write_table(table, output, compression="snappy")
     return output.getvalue()
@@ -199,6 +225,8 @@ def deserialize_manifest(payload: bytes) -> list[ManifestEntry]:
                 thumbnail_url=entry.get("thumbnailUrl"),
                 content_type=entry.get("contentType"),
                 live_status=entry.get("liveStatus"),
+                actual_start_at=entry.get("actualStartAt"),
+                actual_start_backfill_run=entry.get("actualStartBackfillRun"),
             )
             for entry in raw_entries
         ]
@@ -296,6 +324,15 @@ class S3TrackingManifestStore:
             raise TrackingManifestError(f"Failed to read s3://{self.bucket_name}/{key}: {exc}") from exc
         return deserialize_manifest(body), version
 
+    def read_shard_version(self, shard: int) -> str | None:
+        key = manifest_key(shard)
+        try:
+            return self.s3_client.head_object(Bucket=self.bucket_name, Key=key)["ETag"]
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
+                return None
+            raise TrackingManifestError(f"Failed to read s3://{self.bucket_name}/{key}: {exc}") from exc
+
     def write_shard_if_version(self, shard: int, entries: list[ManifestEntry], *, version: str | None) -> str:
         key = manifest_key(shard)
         wrong_shard = [entry.video_id for entry in entries if shard_for_video(entry.video_id) != shard]
@@ -321,7 +358,7 @@ class S3TrackingManifestStore:
                 **condition,
             )
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") in {"PreconditionFailed", "412"}:
+            if exc.response.get("Error", {}).get("Code") in S3_CONDITIONAL_WRITE_CONFLICT_CODES:
                 raise ManifestConflictError(
                     f"Shard {shard:02d} was modified concurrently (expected version {version!r})"
                 ) from exc
@@ -376,9 +413,17 @@ def patch_shard(
     raise last_conflict  # noqa: RSE102 -- last_conflict is always set: the loop only exits via return or this raise
 
 
-def publish_tracking_manifest(videos, store: TrackingManifestStore) -> list[str]:
-    """Unconditionally rebuild and replace the complete tracked-catalog manifest
-    from a full, authoritative Video Master listing.
+def publish_tracking_manifest(
+    videos, store: TrackingManifestStore, *, current_starts: Callable[[], dict[str, tuple[str | None, str | None]]] | None = None
+) -> list[str]:
+    """Rebuild and replace the complete tracked-catalog manifest from a full,
+    authoritative Video Master listing.
+
+    F37: a livestream's start (and the backfill run id beside it) can be stored or removed between that listing and this publication, so it is not
+    taken from the listing. `current_starts()` returns videoId -> (actualStartAt, backfill run id) as Video Master holds them now; it is called after
+    every shard's version was read, and each shard is written only while that version still holds, so a write that landed meanwhile (the rollback's
+    included) makes this read both again. Without `current_starts` the listing's values are written unconditionally, which is refused for a listing
+    that carries any backfill run id.
 
     AWS Cost Recovery (third pass): no longer called by the daily
     `discovery_only` schedule -- that path now uses patch_shard for a bounded,
@@ -419,11 +464,41 @@ def publish_tracking_manifest(videos, store: TrackingManifestStore) -> list[str]
             thumbnail_url=video.thumbnail_url,
             content_type=video.content_type,
             live_status=video.live_status,
+            actual_start_at=getattr(video, "actual_start_at", None),
+            actual_start_backfill_run=getattr(video, "actual_start_backfill_run", None),
         )
         for video in videos
     ]
     partitions = partition_manifest(entries)
-    return [store.write_shard(shard, partitions[shard]) for shard in range(HISTORY_SHARD_COUNT)]
+    if current_starts is None:
+        if any(entry.actual_start_backfill_run for entry in entries):
+            raise TrackingManifestError("this listing carries backfill run ids; publishing it needs current_starts to check them against Video Master")
+        return [store.write_shard(shard, partitions[shard]) for shard in range(HISTORY_SHARD_COUNT)]
+    return _publish_with_current_starts(partitions, store, current_starts)
+
+
+def _publish_with_current_starts(
+    partitions: dict[int, list[ManifestEntry]], store: TrackingManifestStore, current_starts: Callable[[], dict[str, tuple[str | None, str | None]]]
+) -> list[str]:
+    """Write every shard with the starts Video Master holds now, each conditional on the version read before those starts were."""
+    versions = {shard: store.read_shard_version(shard) for shard in range(HISTORY_SHARD_COUNT)}  # BEFORE the starts are read
+    starts = current_starts()
+    keys = []
+    for shard in range(HISTORY_SHARD_COUNT):
+        for attempt in range(1, PATCH_SHARD_MAX_ATTEMPTS + 1):
+            entries = []
+            for entry in partitions[shard]:
+                start, run = starts.get(entry.video_id, (None, None))
+                entries.append(replace(entry, actual_start_at=start, actual_start_backfill_run=run))
+            try:
+                keys.append(store.write_shard_if_version(shard, entries, version=versions[shard]))
+                break
+            except ManifestConflictError:
+                if attempt == PATCH_SHARD_MAX_ATTEMPTS:
+                    raise
+                versions[shard] = store.read_shard_version(shard)
+                starts = current_starts()
+    return keys
 
 
 def _validate_shard(shard: int) -> None:
@@ -447,6 +522,11 @@ def _validate_entry(entry: ManifestEntry) -> None:
         raise TrackingManifestError(f"Manifest entry has invalid 'contentType': {entry!r}")
     if entry.live_status is not None and entry.live_status not in VALID_LIVE_STATUSES:
         raise TrackingManifestError(f"Manifest entry has invalid 'liveStatus': {entry!r}")
+    if entry.actual_start_at is not None:
+        try:
+            datetime.fromisoformat(entry.actual_start_at.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            raise TrackingManifestError(f"Manifest entry has invalid 'actualStartAt': {entry!r}") from None
     if entry.title is not None and not entry.title:
         raise TrackingManifestError(f"Manifest entry has invalid 'title': {entry!r}")
 

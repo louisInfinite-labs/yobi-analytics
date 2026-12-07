@@ -7,6 +7,8 @@ against the real AWS feature it depends on, with no new AWS infrastructure
 (no DynamoDB Streams, no new Lambda, no lock table).
 """
 
+from types import SimpleNamespace
+
 import boto3
 import pytest
 from moto import mock_aws
@@ -17,7 +19,10 @@ from tracking.tracking_manifest import (
     ManifestEntry,
     PATCH_SHARD_MAX_ATTEMPTS,
     S3TrackingManifestStore,
+    TrackingManifestError,
+    manifest_key,
     patch_shard,
+    serialize_manifest,
 )
 
 BUCKET = "test-history-bucket"
@@ -192,3 +197,95 @@ def test_patch_shard_max_attempts_is_a_small_bounded_constant():
     resolve within a couple of retries), never large enough to look like an
     unbounded/infinite retry loop in practice."""
     assert 2 <= PATCH_SHARD_MAX_ATTEMPTS <= 10
+
+
+CONFLICT_RESPONSES = [("PreconditionFailed", 412), ("ConditionalRequestConflict", 409)]
+
+
+def _refuse_conditional_puts(store, *, code: str, status: int, times: int | None, meanwhile=None) -> list[int]:
+    """Make S3 answer a conditional PutObject on this store's client with the error instead of storing it (times=None: every one); returns the refusals so far."""
+    refused: list[int] = []
+
+    def handler(params, **_kwargs):
+        """before-call: refuse a PutObject that carries If-Match / If-None-Match."""
+        if not ({"If-Match", "If-None-Match"} & set(params["headers"])) or (times is not None and len(refused) >= times):
+            return None
+        refused.append(1)
+        if meanwhile is not None:
+            meanwhile()
+        error = {"Error": {"Code": code, "Message": "injected"}, "ResponseMetadata": {"HTTPStatusCode": status}}
+        return SimpleNamespace(status_code=status, headers={}, content=b""), error
+
+    store.s3_client.meta.events.register("before-call.s3.PutObject", handler)
+    return refused
+
+
+@pytest.mark.parametrize(("code", "status"), CONFLICT_RESPONSES)
+def test_write_shard_if_version_reports_both_s3_conflict_responses_as_a_conflict(s3_store, code, status):
+    """S3 answers a lost conditional write with 412, or 409 while another write to the key is in flight: both are a retryable conflict, and nothing is stored."""
+    s3_store.write_shard_if_version(SHARD, [_entry(V1)], version=None)
+    _entries, version = s3_store.read_shard_for_patch(SHARD)
+    _refuse_conditional_puts(s3_store, code=code, status=status, times=None)
+
+    with pytest.raises(ManifestConflictError):
+        s3_store.write_shard_if_version(SHARD, [_entry(V1), _entry(V2)], version=version)
+
+    assert {entry.video_id for entry in s3_store.read_shard(SHARD)} == {V1}
+
+
+def test_write_shard_if_version_still_fails_hard_on_any_other_s3_error(s3_store):
+    """Only the two conflict responses are retryable: a denied write stays a plain TrackingManifestError."""
+    s3_store.write_shard_if_version(SHARD, [_entry(V1)], version=None)
+    _entries, version = s3_store.read_shard_for_patch(SHARD)
+    _refuse_conditional_puts(s3_store, code="AccessDenied", status=403, times=None)
+
+    with pytest.raises(TrackingManifestError) as raised:
+        s3_store.write_shard_if_version(SHARD, [_entry(V1), _entry(V2)], version=version)
+
+    assert not isinstance(raised.value, ManifestConflictError)
+
+
+@pytest.mark.parametrize(("code", "status"), CONFLICT_RESPONSES)
+def test_patch_shard_rebuilds_from_the_current_shard_after_a_refused_write(s3_store, code, status):
+    """The first write is refused while another writer lands its own change: the retry reads the shard again and applies the patch to that, not to the first read."""
+    s3_store.write_shard_if_version(SHARD, [_entry(V1)], version=None)
+    seen: list[set[str]] = []
+
+    def concurrent_writer():
+        """Another writer adds V_CONCURRENT before the retry."""
+        entries, version = s3_store.read_shard_for_patch(SHARD)
+        s3_store.s3_client.put_object(  # unconditional, so it is not itself refused
+            Bucket=BUCKET, Key=manifest_key(SHARD), Body=serialize_manifest(sorted(entries + [_entry(V_CONCURRENT)], key=lambda e: e.video_id)),
+        )
+
+    _refuse_conditional_puts(s3_store, code=code, status=status, times=1, meanwhile=concurrent_writer)
+
+    def apply(entries):
+        """Add V2 to whatever the shard holds."""
+        seen.append({entry.video_id for entry in entries})
+        return entries + [_entry(V2)]
+
+    _key, written = patch_shard(s3_store, SHARD, apply)
+
+    assert seen == [{V1}, {V1, V_CONCURRENT}]  # the second attempt was built from the current shard
+    assert {entry.video_id for entry in written} == {V1, V2, V_CONCURRENT}
+    assert {entry.video_id for entry in s3_store.read_shard(SHARD)} == {V1, V2, V_CONCURRENT}  # nothing the other writer stored was lost
+
+
+@pytest.mark.parametrize(("code", "status"), CONFLICT_RESPONSES)
+def test_patch_shard_gives_up_after_max_attempts_when_every_write_is_refused(s3_store, code, status):
+    """Every write is refused: exactly PATCH_SHARD_MAX_ATTEMPTS fresh reads and writes, then the conflict, with the stored shard untouched."""
+    s3_store.write_shard_if_version(SHARD, [_entry(V1)], version=None)
+    refused = _refuse_conditional_puts(s3_store, code=code, status=status, times=None)
+    reads: list[int] = []
+
+    def apply(entries):
+        """Count the attempts."""
+        reads.append(1)
+        return entries + [_entry(V2)]
+
+    with pytest.raises(ManifestConflictError):
+        patch_shard(s3_store, SHARD, apply)
+
+    assert len(refused) == len(reads) == PATCH_SHARD_MAX_ATTEMPTS
+    assert {entry.video_id for entry in s3_store.read_shard(SHARD)} == {V1}

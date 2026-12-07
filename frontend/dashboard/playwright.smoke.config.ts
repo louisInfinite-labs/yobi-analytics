@@ -2,6 +2,8 @@ import { defineConfig } from "@playwright/test"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
 import { ANALYTICS_LAUNCH_ARGS } from "./e2e/helpers/automationGuard.mjs"
+import { OFFLINE_BROWSER_ARGS, offlineDevCommand, offlineServerEnv } from "./e2e/helpers/offline.mjs"
+import { createRequire } from "node:module"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, "../..")
@@ -36,6 +38,18 @@ if (Boolean(frontendBaseURL) !== Boolean(apiBaseURLOverride)) {
   )
 }
 
+// A real target means real network traffic, possibly to Production: two lingering environment variables must not be enough to cause that.
+if (frontendBaseURL && process.env.SMOKE_ALLOW_REAL_TARGET !== "yes") {
+  throw new Error(
+    "playwright.smoke.config.ts: SMOKE_FRONTEND_URL and SMOKE_API_BASE_URL point this suite at a real target. If that is intended and authorised, also set " +
+      "SMOKE_ALLOW_REAL_TARGET=yes; otherwise unset both variables for the offline run.",
+  )
+}
+
+// Local run (neither variable set): everything is offline -- the fixture API server verifies its own isolation or refuses to start, and the dev server,
+// this runner and the browser can reach only this machine. A run pointed at a real target is a deliberate, separately authorised online run.
+if (!frontendBaseURL) createRequire(import.meta.url)("./e2e/helpers/offlineNodeGuard.cjs")
+
 /** The automated layer of docs/testing/V1_PRODUCTION_E2E_SMOKE_TEST.md --
  * a separate, narrower suite from the existing interaction-regression
  * playwright.config.ts (same framework, same scripts/local_api_server.py
@@ -52,20 +66,20 @@ export default defineConfig({
         {
           command: `"${venvPython}" "${localApiServerScript}" --port ${SMOKE_API_PORT} --enable-smoke-routes`,
           url: `http://127.0.0.1:${SMOKE_API_PORT}/dashboard/chart-catalog`,
-          reuseExistingServer: !process.env.CI,
+          reuseExistingServer: false,
         },
         {
-          command: `npm run dev -- --port ${SMOKE_FRONTEND_PORT} --strictPort`,
+          command: offlineDevCommand(SMOKE_FRONTEND_PORT),
           url: `http://localhost:${SMOKE_FRONTEND_PORT}`,
-          reuseExistingServer: !process.env.CI,
-          env: { VITE_API_BASE_URL: `http://127.0.0.1:${SMOKE_API_PORT}` },
+          reuseExistingServer: false,
+          env: offlineServerEnv({ VITE_API_BASE_URL: `http://127.0.0.1:${SMOKE_API_PORT}` }),
         },
       ],
   use: {
     baseURL: frontendBaseURL || `http://localhost:${SMOKE_FRONTEND_PORT}`,
     // Pointed at production this suite must never reach GA4: GA collection hosts are unresolvable here, and e2e/smoke/helpers.ts also
     // answers any collect request locally (e2e/helpers/automationGuard.mjs).
-    launchOptions: { args: ANALYTICS_LAUNCH_ARGS },
+    launchOptions: { args: frontendBaseURL ? ANALYTICS_LAUNCH_ARGS : [...ANALYTICS_LAUNCH_ARGS, ...OFFLINE_BROWSER_ARGS] },
   },
   projects: [{ name: "chromium", use: { browserName: "chromium" } }],
 })

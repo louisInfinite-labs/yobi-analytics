@@ -36,6 +36,8 @@ jobs:
           echo "Changed files:"; echo "$files"
           backend=false; frontend=false
           echo "$files" | grep -qE '^(src|terraform|tests|scripts)/|^requirements\.txt$|^pytest\.ini$|^\.github/workflows/pr-ci\.yml$' && backend=true
+          # tests/api/test_on_this_day_contract.py reads this app file: a change to it must run the backend tests too.
+          echo "$files" | grep -qE '^frontend/dashboard/src/features/home-room/data/onThisDay\.ts$' && backend=true
           echo "$files" | grep -qE '^frontend/dashboard/|^\.github/workflows/pr-ci\.yml$' && frontend=true
           echo "backend=$backend" >> "$GITHUB_OUTPUT"
           echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
@@ -44,7 +46,7 @@ jobs:
     needs: detect-scope
     if: needs.detect-scope.outputs.backend == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -178,6 +180,53 @@ jobs:
           tests/collection/test_premiere_announcements.py
           tests/notifications/test_premiere_reminder.py
           tests/scripts/deploy/test_package_security.py
+          tests/api/test_videos_on_this_day_api.py
+          tests/api/test_on_this_day_public_access.py
+          tests/api/test_on_this_day_contract.py
+          tests/api/test_actual_start_api_exposure.py
+          tests/collection/test_history_worker_actual_start.py
+          tests/scripts/backfill/test_backfill_video_actual_start.py
+          tests/stores/test_dynamodb_live_status_actual_start.py
+          tests/stores/test_dynamodb_video_actual_start.py
+          tests/tracking/test_actual_start_persistence.py
+          tests/tracking/test_livestream_lifecycle_actual_start.py
+          tests/analytics/test_video_ranking_reducer_wiring.py
+          tests/analytics/test_video_ranking_result.py
+          tests/tracking/test_tracking_manifest.py
+          tests/tracking/test_tracking_manifest_patch.py
+          tests/stores/test_dynamodb_store.py
+          tests/collection/test_history_worker_manifest_patch.py
+          tests/api/test_provisional_new_video_visibility.py
+          tests/collection/test_history_worker_store_binding.py
+          tests/stores/test_dynamodb_video_guarded_put.py
+          tests/collection/test_actual_start_write_switch.py
+          tests/f37_validation/test_ambiguous_timestamps.py
+          tests/f37_validation/test_actual_start_race.py
+          tests/f37_validation/test_backfill_reconciliation_on_moto.py
+          tests/f37_validation/test_rollback_ownership_on_moto.py
+          tests/f37_validation/test_manifest_consistency_on_moto.py
+          tests/f37_validation/test_writer_consistency_on_moto.py
+          tests/f37_validation/test_collector_discovery_on_moto.py
+          tests/f37_validation/test_rollback_evidence_on_moto.py
+          tests/f37_validation/test_file_safety_on_moto.py
+          tests/f37_validation/test_frozen_clock.py
+          tests/f37_validation/test_readonly_role_on_moto.py
+          tests/test_rolling_deploy_gate.py
+          tests/f37_validation/test_writer_package_switch_off.py
+          tests/f37_validation/test_actual_start_recovery.py
+          tests/f37_validation/test_pipeline_end_to_end.py
+          tests/f37_validation/test_backfill_on_moto.py
+          tests/f37_validation/test_backfill_safety_on_moto.py
+          tests/f37_validation/test_on_this_day_params_and_scale.py
+          tests/f37_validation/test_harness_isolation.py
+          tests/f37_validation/test_network_guard_behaviour.py
+          tests/test_offline_guard.py
+
+      # The code from BEFORE F37 must read what this code writes. The gate exports that code and fails unless the compatibility tests really ran:
+      # a failing or missing command, a wrong export, a skip or too few tests all fail this step.
+      - name: Rolling-deploy compatibility with the pre-F37 code (must run)
+        shell: bash
+        run: python scripts/testing/rolling_deploy_gate.py "$RUNNER_TEMP/pre-f37"
 
   frontend-focused-tests:
     needs: detect-scope
@@ -215,6 +264,12 @@ jobs:
           src/features/home-room/components/RecentVideosSection.shelf.test.tsx
           src/features/home-room/components/RecentVideosSection.dynamicTopics.test.tsx
           src/features/home-room/components/RecentVideosSection.desktopSearchBackend.test.tsx
+          src/features/home-room/components/RecentVideosSection.onThisDay.test.tsx
+          src/features/home-room/components/RecentVideosSection.onThisDayDates.test.tsx
+          src/features/home-room/data/onThisDay.test.ts
+          src/features/home-room/model/onThisDay.test.ts
+          src/features/home-room/model/onThisDayFeature.test.ts
+          src/features/home-room/components/OnThisDayView.undatedCopy.test.tsx
           src/features/video-search/data/videoSearch.test.ts
           src/features/video-search/hooks/useVideoSearch.test.ts
           src/features/video-search/model/queryNormalization.test.ts
@@ -382,6 +437,7 @@ jobs:
           src/app/navigation/usePageViewTracking.test.tsx
           src/features/oshi/hooks/useSelectedCreator.test.ts
           src/shared/analytics/analytics.test.ts
+          src/test/offlineGuard.test.ts
 
   # The stable required check. Always runs (even when a test group failed or was skipped) and decides from the results:
   # a group whose scope was detected MUST have succeeded; a group whose scope was not detected must have been skipped.

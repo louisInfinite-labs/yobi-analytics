@@ -124,7 +124,7 @@ def world(monkeypatch, aws_credentials):
             return [video.video_id for video in videos], videos
 
         monkeypatch.setattr(main_module, "_discover_creator", discover_creator)
-        monkeypatch.setattr(main_module, "upsert_videos", w.upserted.append)
+        monkeypatch.setattr(main_module, "insert_videos_if_absent", w.upserted.append)
         monkeypatch.setattr(main_module, "record_new_video_events", notification_events_store.record_new_video_events)
         monkeypatch.setattr(premiere_announcements, "read_snapshot_streams", lambda: list(w.streams))
         monkeypatch.setattr(premiere_announcements, "get_upcoming_premiere_facts", fetch_facts)
@@ -459,7 +459,7 @@ def test_the_step_runs_only_after_the_ordinary_discovery_is_fully_persisted(worl
     order: list[str] = []
     real_record = notification_events_store.record_new_video_events
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos, **kw: order.append(f"events:{len(videos)}") or real_record(videos, **kw))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: order.append("video_master"))
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: order.append("video_master"))
     original_fetch = premiere_announcements.get_upcoming_premiere_facts
 
     def _tracking_fetch(youtube, video_ids):

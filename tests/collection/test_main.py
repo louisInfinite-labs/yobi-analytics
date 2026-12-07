@@ -69,7 +69,7 @@ def test_run_discovery_persists_and_notifies_newly_discovered_videos(monkeypatch
 
     upserted = []
     notified = []
-    monkeypatch.setattr(main_module, "upsert_videos", upserted.append)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", upserted.append)
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos, **kw: notified.append(videos))
 
     result = main_module.run_discovery()
@@ -83,7 +83,7 @@ def test_run_discovery_stamps_the_window_it_serves_on_every_event(monkeypatch):
     monkeypatch.setattr(main_module, "load_videos", lambda: [_video("already_known")])
     monkeypatch.setattr(main_module, "get_active_creators", lambda: [_creator()])
     monkeypatch.setattr(main_module, "_discover_creator", lambda *a, **k: (["v1"], [_video("v1")]))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: None)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: None)
     sources = []
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos, *, discovery_source: sources.append(discovery_source))
 
@@ -109,7 +109,7 @@ def test_run_discovery_records_the_events_before_it_writes_video_master(monkeypa
     monkeypatch.setattr(main_module, "_discover_creator", lambda *a, **k: (["v1"], [_video("v1")]))
     order = []
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos, **kw: order.append("events"))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: order.append("video_master"))
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: order.append("video_master"))
 
     assert main_module.run_discovery("0900") == 0
 
@@ -130,7 +130,7 @@ def test_run_discovery_fails_without_persisting_when_the_events_cannot_be_record
         raise AssertionError("videos must not be persisted when their events could not be recorded")
 
     monkeypatch.setattr(main_module, "record_new_video_events", _unavailable)
-    monkeypatch.setattr(main_module, "upsert_videos", _must_not_persist)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", _must_not_persist)
 
     assert main_module.run_discovery("2200") == 1
 
@@ -162,7 +162,7 @@ def test_run_discovery_continues_past_one_creators_youtube_error(monkeypatch):
 
     monkeypatch.setattr(main_module, "_discover_creator", _discover)
     upserted = []
-    monkeypatch.setattr(main_module, "upsert_videos", upserted.append)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", upserted.append)
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos, **kw: None)
 
     result = main_module.run_discovery()
@@ -187,7 +187,7 @@ def test_run_discovery_persists_partial_results_and_fails_on_quota_exhaustion(mo
 
     monkeypatch.setattr(main_module, "_discover_creator", _discover)
     upserted = []
-    monkeypatch.setattr(main_module, "upsert_videos", upserted.append)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", upserted.append)
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos, **kw: None)
 
     result = main_module.run_discovery()
@@ -203,7 +203,7 @@ def test_run_discovery_returns_1_when_persisting_fails(monkeypatch):
     def _boom(videos):
         raise VideoMasterError("simulated write failure")
 
-    monkeypatch.setattr(main_module, "upsert_videos", _boom)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", _boom)
 
     assert main_module.run_discovery() == 1
 
@@ -239,7 +239,7 @@ def test_run_discovery_continues_when_manifest_publishing_fails(monkeypatch):
     monkeypatch.setenv("YOBI_HISTORY_BUCKET", "fake-history-bucket")
     monkeypatch.setattr(main_module, "get_active_creators", lambda: [_creator()])
     monkeypatch.setattr(main_module, "_discover_creator", lambda *a, **k: (["v1"], [_video("v1")]))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: None)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: None)
     monkeypatch.setattr(main_module, "_known_ids_by_creator", lambda: {})
 
     def _boom(store, shard, apply):
@@ -275,7 +275,7 @@ def test_main_continues_when_manifest_publishing_fails(monkeypatch):
 
     monkeypatch.setattr(main_module, "get_video_statistics", fake_statistics)
     monkeypatch.setattr(main_module, "save_daily_collection", lambda *args: ("history", "summary"))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: None)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: None)
 
     def _boom(videos, store):
         raise TrackingManifestError("simulated S3 write failure")
@@ -294,7 +294,7 @@ def test_run_discovery_continues_when_manifest_publishing_raises_an_unexpected_e
     monkeypatch.setenv("YOBI_HISTORY_BUCKET", "fake-history-bucket")
     monkeypatch.setattr(main_module, "get_active_creators", lambda: [_creator()])
     monkeypatch.setattr(main_module, "_discover_creator", lambda *a, **k: (["v1"], [_video("v1")]))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: None)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: None)
     monkeypatch.setattr(main_module, "_known_ids_by_creator", lambda: {})
 
     def _boom(store, shard, apply):
@@ -327,7 +327,7 @@ def test_main_continues_when_manifest_publishing_raises_an_unexpected_error(monk
 
     monkeypatch.setattr(main_module, "get_video_statistics", fake_statistics)
     monkeypatch.setattr(main_module, "save_daily_collection", lambda *args: ("history", "summary"))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: None)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: None)
 
     def _boom(videos, store):
         raise RuntimeError("simulated pyarrow runtime failure")
@@ -347,7 +347,7 @@ def test_manifest_publishing_succeeds_when_configured(monkeypatch):
     monkeypatch.setenv("YOBI_HISTORY_BUCKET", "fake-history-bucket")
     monkeypatch.setattr(main_module, "get_active_creators", lambda: [_creator()])
     monkeypatch.setattr(main_module, "_discover_creator", lambda *a, **k: (["v1"], [_video("v1")]))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: None)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: None)
     monkeypatch.setattr(main_module, "_known_ids_by_creator", lambda: {})
 
     def _boom(*args, **kwargs):
@@ -425,7 +425,7 @@ def test_collection_only_requests_videos_selected_by_tiered_due_selection(monkey
     monkeypatch.setattr(main_module, "save_daily_collection", lambda *args: ("history", "summary"))
     monkeypatch.setattr(
         main_module,
-        "upsert_videos",
+        "insert_videos_if_absent",
         lambda videos: (_ for _ in ()).throw(AssertionError("daily collection must not rewrite VideoMaster")),
     )
 
@@ -460,7 +460,7 @@ def test_collection_includes_tracked_ids_missing_a_video_master_record(monkeypat
 
     monkeypatch.setattr(main_module, "get_video_statistics", fake_statistics)
     monkeypatch.setattr(main_module, "save_run_summary", lambda *args: ("summary",))
-    monkeypatch.setattr(main_module, "upsert_videos", lambda videos: None)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", lambda videos: None)
 
     # No usable statistics came back for the sole due video, so main() reports
     # the run as failed (Roadmap 1.6) -- this test only cares that the missing
@@ -491,7 +491,7 @@ def test_successful_collection_does_not_rewrite_video_master_scheduler_state(mon
     )
     monkeypatch.setattr(main_module, "save_daily_collection", lambda *args: ("history", "summary"))
     writes = []
-    monkeypatch.setattr(main_module, "upsert_videos", writes.append)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", writes.append)
 
     assert main_module.main() == 0
     assert writes == []
@@ -710,6 +710,11 @@ class _FakeVideoMaster:
     def upsert(self, videos):
         self.videos.extend(videos)
 
+    def insert_if_absent(self, videos):
+        stored = {video.video_id: video for video in self.videos}
+        self.videos.extend(video for video in videos if video.video_id not in stored)
+        return [stored[video.video_id] for video in videos if video.video_id in stored]
+
 
 def _wire_ingestion(monkeypatch, playlist, *, creators):
     """Run run_discovery against an in-memory Video Master and a fake uploads playlist (newest first)."""
@@ -728,7 +733,7 @@ def _wire_ingestion(monkeypatch, playlist, *, creators):
     monkeypatch.setattr(main_module, "discover_all_videos", discover_all)
     monkeypatch.setattr(main_module, "discover_new_videos", discover_new)
     monkeypatch.setattr(main_module, "load_videos", store.load)
-    monkeypatch.setattr(main_module, "upsert_videos", store.upsert)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", store.insert_if_absent)
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos, **kw: notified.extend(v.video_id for v in videos))
     return store, notified
 
@@ -820,7 +825,7 @@ def _first_ingestion_main_setup(monkeypatch, discover):
     monkeypatch.setattr(main_module, "save_run_summary", lambda *args: ("summary",))
     monkeypatch.setattr(main_module, "_discover_creator", discover)
     upserted, notified = [], []
-    monkeypatch.setattr(main_module, "upsert_videos", upserted.extend)
+    monkeypatch.setattr(main_module, "insert_videos_if_absent", upserted.extend)
     monkeypatch.setattr(main_module, "record_new_video_events", lambda videos: notified.extend(v.video_id for v in videos))
     return upserted, notified
 

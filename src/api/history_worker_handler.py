@@ -12,7 +12,7 @@ from collection import execution_lock
 from ops.config import get_api_key
 from tracking.creator_master import get_active_creators
 from stores.history_store import HISTORY_SHARD_COUNT, S3HistoryStore
-from collection.history_worker import collect_history_shard
+from collection.history_worker import collect_history_shard, require_conditional_write_support
 from tracking.tracking_manifest import S3TrackingManifestStore
 from collection.youtube_client import QuotaExhaustedError, build_youtube_client
 from collection.subscriber_snapshot import collect_subscriber_snapshot_if_missing
@@ -59,6 +59,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     if "validatedShards" in event:
         return _acquire_execution_lock(event)
     shard = _validate_shard(event.get("shard"))
+    # Fail before any secret/YouTube/S3 work if this deployment mixes a newer worker with an older store (see the function's own docstring).
+    require_conditional_write_support(dynamodb_store)
     report_date = date.fromisoformat(event["reportDate"])
     owner_token = event["ownerToken"]
     now = datetime.now(COLLECTION_TIMEZONE)

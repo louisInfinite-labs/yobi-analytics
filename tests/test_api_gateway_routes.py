@@ -25,6 +25,19 @@ def test_every_api_gateway_route_has_a_handler_or_a_deliberate_retired_answer():
     assert _terraform_routes() <= set(api_handler._ROUTES) | set(api_handler._RETIRED_ROUTES)
 
 
+def test_on_this_day_is_published_as_the_public_get_only():
+    """F37 is a read: one GET route, no writing method on its path."""
+    assert {route for route in _terraform_routes() if "on-this-day" in route} == {"GET /creators/{creatorId}/videos/on-this-day"}
+
+
+def test_the_cors_rule_is_unchanged_by_the_public_on_this_day_read():
+    """A browser's cross-origin GET is already allowed by the existing rule: F37 changes nothing in it."""
+    block = re.search(r"cors_configuration\s*\{(.*?)\}", API_GATEWAY_TF.read_text(encoding="utf-8"), re.DOTALL).group(1)
+    allowed = {name: re.findall(r'"([^"]+)"', re.search(name + r"\s*=\s*\[(.*?)\]", block).group(1)) for name in ("allow_origins", "allow_methods", "allow_headers")}
+
+    assert allowed == {"allow_origins": ["*"], "allow_methods": ["GET", "POST", "PUT", "DELETE"], "allow_headers": ["content-type", "x-admin-key", "x-client-secret"]}
+
+
 def test_every_handler_route_has_a_gateway_route_except_the_ones_without_one():
     assert set(api_handler._ROUTES) - _terraform_routes() == _HANDLERS_WITHOUT_GATEWAY_ROUTE
 

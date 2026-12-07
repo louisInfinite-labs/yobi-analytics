@@ -44,7 +44,7 @@ from stores.snapshot_store import (
 )
 from stores.snapshot_store import _summary_to_raw
 from stores.snapshot_store import _to_raw as _snapshot_to_raw
-from tracking.video_master import VALID_CONTENT_TYPES, VALID_LIVE_STATUSES, Video, VideoMasterError
+from tracking.video_master import ACTUAL_START_BACKFILL_RUN_ATTR, VALID_CONTENT_TYPES, VALID_LIVE_STATUSES, Video, VideoMasterError
 from tracking.video_master import _parse_video as _parse_video_raw
 from tracking.video_master import _to_raw as _video_to_raw
 from tracking.video_topics import TOPIC_IDS
@@ -204,6 +204,90 @@ def upsert_videos(videos: list[Video]) -> None:
         raise VideoMasterError(f"Failed to write to {VIDEO_MASTER_TABLE}: {exc}") from exc
 
 
+def insert_videos_if_absent(videos: list[Video]) -> list[Video]:
+    """Insert each video only if no Video Master row with its videoId exists yet; never replaces a stored row (F37 discovery data integrity).
+
+    Discovery decides a video is new from the tracking manifest, which can lag Video Master (a failed manifest patch), so a "new" video may already be stored
+    with its type, liveStatus and actualStartAt. Each put carries `attribute_not_exists(videoId)`, so the existence check and the write are one atomic step and
+    a concurrent writer cannot slip a row in between them. A rejected put is an existing-record case, never retried unconditionally: the stored row is re-read
+    (strongly consistent) and returned. If that row vanished in between (not expected), the conditional insert is attempted once more, still conditional.
+    Returns the stored records of the videos that were NOT inserted; raises VideoMasterError on any other failure.
+    """
+    if not videos:
+        return []
+    # Serialized up front so one invalid video rejects the whole batch instead of leaving the videos before it already written.
+    items = [(video, _video_to_item(video)) for video in videos]
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    existing: list[Video] = []
+    for video, item in items:
+        for _attempt in range(2):
+            try:
+                table.put_item(Item=item, ConditionExpression="attribute_not_exists(videoId)")
+                break
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise VideoMasterError(f"Failed to write to {VIDEO_MASTER_TABLE}: {exc}") from exc
+                stored = get_video_consistent(video.video_id)
+                if stored is not None:
+                    existing.append(stored)
+                    break
+        else:
+            raise VideoMasterError(f"Video {video.video_id!r} was neither insertable nor readable in {VIDEO_MASTER_TABLE}")
+    return existing
+
+
+def put_video_if_live_state_unchanged(
+    video: Video, *, expected_live_status: str | None, expected_has_actual_start: bool, expected_backfill_run: str | None = None
+) -> bool:
+    """Whole-item put of one livestream that only lands if no other writer touched its live state since the caller read it (F37 data integrity).
+
+    The scheduler write-back replaces the whole item, while the completion lifecycle (`set_video_live_status`) and the start backfill
+    (`set_video_actual_start`) write single attributes with targeted UpdateItems. When one of those lands between the worker's read and its put, an unconditional
+    put silently erases it. This put is conditional on the item still existing, `liveStatus` still being what the caller read (absent when None) and, if the
+    caller read no `actualStartAt`, still having none. A stored start's value is not guarded (writers fill it first-write-wins), but the backfill run id beside it
+    can be removed (the lifecycle confirming that start, or the rollback), so a caller that read one passes it as `expected_backfill_run` and the put only
+    lands while that very id is still stored.
+    Costs the same one write unit as the unconditional put it replaces; only a rejected write (rare) adds a re-read in the caller.
+    Returns False when the condition rejects the write; raises VideoMasterError on any other failure.
+    """
+    item = _video_to_item(video)
+    names = {"#videoId": "videoId", "#liveStatus": "liveStatus"}
+    values: dict[str, Any] = {}
+    if expected_live_status is None:
+        condition = "attribute_exists(#videoId) AND attribute_not_exists(#liveStatus)"
+    else:
+        condition = "attribute_exists(#videoId) AND #liveStatus = :liveStatus"
+        values[":liveStatus"] = expected_live_status
+    if not expected_has_actual_start:
+        names["#actualStartAt"] = "actualStartAt"
+        condition += " AND attribute_not_exists(#actualStartAt)"
+    if expected_backfill_run is not None:
+        names["#run"] = ACTUAL_START_BACKFILL_RUN_ATTR
+        values[":run"] = expected_backfill_run
+        condition += " AND #run = :run"
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    kwargs: dict[str, Any] = {"Item": item, "ConditionExpression": condition, "ExpressionAttributeNames": names}
+    if values:
+        kwargs["ExpressionAttributeValues"] = values
+    try:
+        table.put_item(**kwargs)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise VideoMasterError(f"Failed to write to {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return True
+
+
+def get_video_consistent(video_id: str) -> Video | None:
+    """Like get_video, but a strongly consistent read (one full read unit instead of half): used only to re-read an item after a rejected guarded put."""
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    try:
+        item = table.get_item(Key={"videoId": video_id}, ConsistentRead=True).get("Item")
+    except ClientError as exc:
+        raise VideoMasterError(f"Failed to read {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return _item_to_video(item) if item else None
+
+
 def scan_video_topic_items() -> list[dict[str, Any]]:
     """Scan Video Master for each item's videoId/title/topic only (an ops scan, not a request path)."""
     table = _resource().Table(VIDEO_MASTER_TABLE)
@@ -244,6 +328,42 @@ def scan_video_classification_items() -> list[dict[str, Any]]:
     except ClientError as exc:
         raise VideoMasterError(f"Failed to scan {VIDEO_MASTER_TABLE}: {exc}") from exc
     return items
+
+
+def scan_video_actual_start_items(*, consistent: bool = False) -> list[dict[str, Any]]:
+    """Scan Video Master for each item's videoId/creatorId/contentType/liveStatus/actualStartAt (and its backfill run id) only: the F37 backfill's
+    planning scan and the manifest rebuild's check, not a request path. `consistent` asks for a strongly consistent scan."""
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    scan_kwargs = {
+        "ProjectionExpression": "#videoId, #creatorId, #contentType, #liveStatus, #actualStartAt, #run",
+        "ExpressionAttributeNames": {
+            "#videoId": "videoId",
+            "#creatorId": "creatorId",
+            "#contentType": "contentType",
+            "#liveStatus": "liveStatus",
+            "#actualStartAt": "actualStartAt",
+            "#run": ACTUAL_START_BACKFILL_RUN_ATTR,
+        },
+        "ConsistentRead": consistent,
+    }
+    items: list[dict[str, Any]] = []
+    try:
+        response = table.scan(**scan_kwargs)
+        items.extend(response.get("Items", []))
+        while "LastEvaluatedKey" in response:
+            response = table.scan(ExclusiveStartKey=response["LastEvaluatedKey"], **scan_kwargs)
+            items.extend(response.get("Items", []))
+    except ClientError as exc:
+        raise VideoMasterError(f"Failed to scan {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return items
+
+
+def read_current_starts() -> dict[str, tuple[str | None, str | None]]:
+    """videoId -> (actualStartAt, backfill run id) as Video Master holds them now (strongly consistent scan), for a full manifest rebuild."""
+    return {
+        item["videoId"]: (item.get("actualStartAt"), item.get(ACTUAL_START_BACKFILL_RUN_ATTR))
+        for item in scan_video_actual_start_items(consistent=True)
+    }
 
 
 # DynamoDB's own per-call cap for BatchGetItem's Keys list.
@@ -427,8 +547,13 @@ def set_video_classification(video_id: str, content_type: str, live_status: str 
     return True
 
 
-def set_video_live_status(video_id: str, live_status: str) -> bool:
+def set_video_live_status(video_id: str, live_status: str, actual_start_at: str | None = None) -> bool:
     """Set only `liveStatus` on an existing content_type="live" video, leaving every other field untouched.
+
+    `actual_start_at` (F37, a normalized UTC instant, see tracking.video_master.normalize_actual_start) rides in this SAME UpdateItem -- no extra write --
+    and only fills a missing `actualStartAt` (`if_not_exists`): a stored start is never replaced, and a call without one never touches the attribute.
+    When the stored start is this very time, the same write drops any backfill run id beside it: two writers now hold it, so the rollback can no longer
+    prove it is the backfill's and keeps it. Only a stored start that differs costs a second request.
 
     The livestream-completion-lifecycle job's targeted write for a status transition that happens AFTER initial
     classification (upcoming -> live -> completed), unlike set_video_classification above which only ever fills a
@@ -439,19 +564,36 @@ def set_video_live_status(video_id: str, live_status: str) -> bool:
     if live_status not in VALID_LIVE_STATUSES:
         raise ValueError(f"Unknown live status: {live_status!r}")
     table = _resource().Table(VIDEO_MASTER_TABLE)
-    try:
-        table.update_item(
-            Key={"videoId": video_id},
-            UpdateExpression="SET #liveStatus = :liveStatus",
-            ConditionExpression="attribute_exists(#videoId) AND #contentType = :live",
-            ExpressionAttributeNames={"#videoId": "videoId", "#contentType": "contentType", "#liveStatus": "liveStatus"},
-            ExpressionAttributeValues={":live": "live", ":liveStatus": live_status},
-        )
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            return False
-        raise VideoMasterError(f"Failed to set live status in {VIDEO_MASTER_TABLE}: {exc}") from exc
-    return True
+    names = {"#videoId": "videoId", "#contentType": "contentType", "#liveStatus": "liveStatus"}
+    values: dict[str, Any] = {":live": "live", ":liveStatus": live_status}
+    update = "SET #liveStatus = :liveStatus"
+    condition = "attribute_exists(#videoId) AND #contentType = :live"
+    attempts = []
+    if actual_start_at is not None:
+        names["#actualStartAt"] = "actualStartAt"
+        values[":start"] = actual_start_at
+        # First the usual case: no start yet, or this very one.
+        attempts.append((
+            update + ", #actualStartAt = :start REMOVE #run",
+            condition + " AND (attribute_not_exists(#actualStartAt) OR #actualStartAt = :start)",
+            {**names, "#run": ACTUAL_START_BACKFILL_RUN_ATTR},
+        ))
+        update += ", #actualStartAt = if_not_exists(#actualStartAt, :start)"
+    attempts.append((update, condition, names))
+    for expression, guard, expression_names in attempts:
+        try:
+            table.update_item(
+                Key={"videoId": video_id},
+                UpdateExpression=expression,
+                ConditionExpression=guard,
+                ExpressionAttributeNames=expression_names,
+                ExpressionAttributeValues=values,
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise VideoMasterError(f"Failed to set live status in {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return False
 
 
 def set_video_short(video_id: str) -> bool:
@@ -477,6 +619,37 @@ def set_video_short(video_id: str) -> bool:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             return False
         raise VideoMasterError(f"Failed to mark a Short in {VIDEO_MASTER_TABLE}: {exc}") from exc
+    return True
+
+
+def set_video_actual_start(video_id: str, actual_start_at: str, backfill_run: str) -> bool:
+    """Set `actualStartAt`, and the backfill run that wrote it, on an existing livestream that has no start yet; nothing else is touched (F37 backfill).
+
+    A targeted UpdateItem rather than upsert_videos' whole-item put, conditional on the video existing, being a livestream (contentType = "live") and
+    having NO stored start, so a stored start is never overwritten. The run id is stored in the same write: it proves later (rollback) that this write
+    landed, however its answer was received. The one exception to "no stored start" is this very write already being there (same value, same run): a
+    retry after a lost answer then reports success instead of a rejection. Returns False when the condition rejects the write (missing video, not a
+    livestream, or a start someone else stored).
+    """
+    if not backfill_run:
+        raise ValueError("backfill_run is required: an unmarked write could never be told apart from another writer's")
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    try:
+        table.update_item(
+            Key={"videoId": video_id},
+            UpdateExpression="SET #actualStartAt = :start, #run = :run",
+            ConditionExpression=(
+                "attribute_exists(#videoId) AND #contentType = :live AND (attribute_not_exists(#actualStartAt) OR (#actualStartAt = :start AND #run = :run))"
+            ),
+            ExpressionAttributeNames={
+                "#videoId": "videoId", "#contentType": "contentType", "#actualStartAt": "actualStartAt", "#run": ACTUAL_START_BACKFILL_RUN_ATTR,
+            },
+            ExpressionAttributeValues={":live": "live", ":start": actual_start_at, ":run": backfill_run},
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise VideoMasterError(f"Failed to set actual start in {VIDEO_MASTER_TABLE}: {exc}") from exc
     return True
 
 

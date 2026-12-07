@@ -41,11 +41,16 @@ from collection.youtube_client import QuotaExhaustedError, YouTubeAPIError, buil
 # etc. stay exactly as Video Master already had them after a run) --
 # see test_successful_collection_does_not_rewrite_video_master_scheduler_state.
 if os.environ.get("YOBI_STORAGE_BACKEND") == "dynamodb":
-    from stores.dynamodb_store import load_videos, save_daily_collection, save_run_summary, upsert_videos
+    from stores.dynamodb_store import insert_videos_if_absent, load_videos, save_daily_collection, save_run_summary
+    from stores.dynamodb_store import get_video_consistent as _get_stored_video
+    from stores.dynamodb_store import read_current_starts as _current_starts
     from stores.notification_events_store import NotificationEventsStoreError, record_new_video_events
 else:
     from stores.snapshot_store import save_daily_collection, save_run_summary
-    from tracking.video_master import load_videos, upsert_videos
+    from tracking.video_master import insert_videos_if_absent, load_videos
+
+    _current_starts = None  # no backfill writes to the local JSON catalog, so a rebuild has no stored start to re-check
+    _get_stored_video = None  # likewise nothing else writes the local JSON catalog while a run is patching the manifest
 
     class NotificationEventsStoreError(Exception):
         """Placeholder so main.py's except clause is valid locally; never raised (see below)."""
@@ -133,22 +138,24 @@ def main() -> int:
                 # return here rather than propagate into that handler.
                 if newly_discovered:
                     try:
-                        upsert_videos(newly_discovered)
+                        inserted, already_stored = _persist_discovered_videos(newly_discovered)
                     except VideoMasterError as upsert_exc:
                         print(f"Error: failed to persist discovered videos before stopping: {upsert_exc}")
                         return 1
-                    _publish_manifest_if_configured([*known_videos, *newly_discovered])
-                    _record_new_video_events_best_effort(newly_discovered, first_ingestion_creator_ids, collection_time)
+                    _publish_manifest_if_configured([*known_videos, *inserted, *already_stored])
+                    _record_new_video_events_best_effort(inserted, first_ingestion_creator_ids, collection_time)
                 print(f"Error: YouTube quota exhausted during discovery: {exc}")
                 return 1
             except YouTubeAPIError as exc:
                 print(f"Warning: discovery failed for {creator.display_name} ({creator.organization}): {exc}")
                 tracking_universe.extend(known_ids)
 
+        inserted: list[Video] = []
+        already_stored: list[Video] = []
         if newly_discovered:
-            upsert_videos(newly_discovered)
-            _record_new_video_events_best_effort(newly_discovered, first_ingestion_creator_ids, collection_time)
-        _publish_manifest_if_configured([*known_videos, *newly_discovered])
+            inserted, already_stored = _persist_discovered_videos(newly_discovered)
+            _record_new_video_events_best_effort(inserted, first_ingestion_creator_ids, collection_time)
+        _publish_manifest_if_configured([*known_videos, *inserted, *already_stored])
 
         # Restored tiered due-selection (Roadmap 1.5, tracking_schedule.py):
         # a video published within the last RECENT_MAX_AGE_DAYS days is
@@ -160,7 +167,7 @@ def main() -> int:
         # id somehow missing a record is included unconditionally, matching
         # is_due_today's own "can't tell, so check it today" fallback.
         video_by_id = {video.video_id: video for video in known_videos}
-        video_by_id.update({video.video_id: video for video in newly_discovered})
+        video_by_id.update({video.video_id: video for video in [*inserted, *already_stored]})
         tracked_ids = set(tracking_universe)
         as_of_date = collection_time.date()
         known_candidates = [
@@ -282,6 +289,10 @@ def run_discovery(window: str | None = None) -> int:
     change carries no risk of altering main()'s own already-relied-upon
     control flow.
 
+    Discovered videos are inserted with a conditional write that never replaces a stored row: a video already in Video Master but missing from the
+    manifest (a failed manifest patch) keeps its stored type, liveStatus and actualStartAt, and the manifest is patched from that stored record.
+    It is also not new: it gets no new-video event (events are recorded only for videos Video Master does not hold yet), however many days the manifest stays unpatched.
+
     The new-video events are recorded BEFORE the videos are written to Video Master, and a failure to record them fails the run.
     Once a video is in Video Master it is "known" and is never discovered again, so an event that failed to record AFTER the
     upsert would be lost for good; recorded first, the worst case is the next window rediscovering the video and recording the
@@ -336,26 +347,45 @@ def run_discovery(window: str | None = None) -> int:
 
     announcements_on = premiere_announcements.announcements_enabled()
 
+    inserted: list[Video] = []
+    already_stored: list[Video] = []
     if newly_discovered:
-        # A Premiere this Collector already announced from the shared snapshot has its event; its later uploads-playlist discovery still
-        # persists the video below but records no second event (the dispatcher would dedupe it by video anyway).
-        to_record = (
-            premiere_announcements.without_announced(newly_discovered, _announced_premiere_ids_best_effort())
-            if announcements_on
-            else newly_discovered
-        )
+        # "Not in the manifest" is not "new": a video Video Master already holds (its manifest patch failed) is rediscovered too, and it must neither be notified
+        # again nor be written over. Only videos Video Master does not hold are genuinely new. A failed check records and persists nothing, so the next
+        # window rediscovers every one of them: a notification is never dropped for lack of an answer.
         try:
-            _record_new_video_events(to_record, first_ingestion_creator_ids, run_time, source=source)
-        except NotificationEventsStoreError as exc:
-            print(f"Error: failed to record new-video events (videos not persisted, the next window rediscovers them): {exc}")
-            return 1
-        try:
-            upsert_videos(newly_discovered)
+            preexisting = _stored_videos_among(newly_discovered)
         except VideoMasterError as exc:
-            print(f"Error: failed to persist discovered videos: {exc}")
+            print(f"Error: failed to check which discovered videos Video Master already holds (nothing recorded or persisted, the next window rediscovers them): {exc}")
             return 1
+        fresh = [video for video in newly_discovered if video.video_id not in preexisting]
+        if preexisting:
+            print(f"{len(preexisting)} discovered video(s) were already in Video Master (missing from the manifest); no new-video event is recorded and their stored records are kept")
+        if fresh:
+            # A Premiere this Collector already announced from the shared snapshot has its event; its later uploads-playlist discovery still
+            # persists the video below but records no second event (the dispatcher would dedupe it by video anyway).
+            to_record = (
+                premiere_announcements.without_announced(fresh, _announced_premiere_ids_best_effort())
+                if announcements_on
+                else fresh
+            )
+            try:
+                _record_new_video_events(to_record, first_ingestion_creator_ids, run_time, source=source)
+            except NotificationEventsStoreError as exc:
+                print(f"Error: failed to record new-video events (videos not persisted, the next window rediscovers them): {exc}")
+                return 1
+            try:
+                inserted, raced = _persist_discovered_videos(fresh)
+            except VideoMasterError as exc:
+                print(f"Error: failed to persist discovered videos: {exc}")
+                return 1
+            if raced:
+                print(f"{len(raced)} discovered video(s) were stored by another writer meanwhile; kept their stored records")
+            already_stored = [*preexisting.values(), *raced]
+        else:
+            already_stored = list(preexisting.values())
 
-    _patch_manifest_with_new_videos_if_configured(newly_discovered)
+    _patch_manifest_with_new_videos_if_configured(inserted, already_stored)
 
     # The optional Premiere announcement step runs only AFTER the ordinary discovery is fully persisted, and nothing it does can change this run's outcome.
     if announcements_on and not quota_exhausted:
@@ -455,7 +485,56 @@ def _known_ids_by_creator() -> dict[str, set[str]]:
     return result
 
 
-def _patch_manifest_with_new_videos_if_configured(new_videos: list[Video]) -> None:
+def _stored_videos_among(videos: list[Video]) -> dict[str, Video]:
+    """The Video Master records that already exist for these discovered videos, keyed by video id.
+
+    One strongly consistent GetItem per video, so a row stored moments ago is never missed; discovery finds few videos per window. It needs dynamodb:GetItem
+    on Video Master (as does the conflict re-read of insert_videos_if_absent, which also needs dynamodb:PutItem for the conditional insert, replacing the earlier
+    BatchWriteItem). The collector role's effective grant of these is not verified here and must be checked before deployment. The local catalog is read whole instead.
+    """
+    wanted = sorted({video.video_id for video in videos})
+    if _get_stored_video is None:
+        stored = {video.video_id: video for video in load_videos()}
+        return {video_id: stored[video_id] for video_id in wanted if video_id in stored}
+    found = {}
+    for video_id in wanted:
+        record = _get_stored_video(video_id)
+        if record is not None:
+            found[video_id] = record
+    return found
+
+
+def _persist_discovered_videos(videos: list[Video]) -> tuple[list[Video], list[Video]]:
+    """Insert discovered videos into Video Master without ever replacing a stored row.
+
+    Returns (inserted, already_stored): the videos this call inserted, and the stored records of those that already existed (a video can be in Video Master yet
+    missing from the manifest, or be written by a concurrent run between discovery and this insert). Callers use the stored record, never the bare discovered one.
+    """
+    already_stored = list(insert_videos_if_absent(videos) or [])
+    stored_ids = {video.video_id for video in already_stored}
+    return [video for video in videos if video.video_id not in stored_ids], already_stored
+
+
+def _manifest_entry_from_stored(video: Video) -> ManifestEntry:
+    """A manifest entry mirroring a Video Master record, including content type, live status, actual start and backfill run id."""
+    return ManifestEntry(
+        video_id=video.video_id,
+        creator_id=video.creator_id,
+        active=True,
+        discovered_at=video.discovered_at,
+        published_at=video.published_at,
+        activity_state=video.activity_state,
+        topic=video.topic,
+        title=video.title,
+        thumbnail_url=video.thumbnail_url,
+        content_type=video.content_type,
+        live_status=video.live_status,
+        actual_start_at=video.actual_start_at,
+        actual_start_backfill_run=video.actual_start_backfill_run,
+    )
+
+
+def _patch_manifest_with_new_videos_if_configured(new_videos: list[Video], already_stored: list[Video] | None = None) -> None:
     """Add exactly the newly discovered videos to the manifest, one bounded
     read-modify-write per affected shard -- never a full-catalog Scan or a
     full HISTORY_SHARD_COUNT-shard republish (AWS Cost Recovery, third pass).
@@ -464,7 +543,7 @@ def _patch_manifest_with_new_videos_if_configured(new_videos: list[Video]) -> No
     docstring: a failure here means history_worker's next run sees a
     manifest missing today's new videos until a later successful patch
     fixes it -- never a reason to fail discovery, which has already durably
-    written these videos to Video Master (upsert_videos, called before this).
+    written these videos to Video Master (_persist_discovered_videos, called before this).
 
     Each affected shard's patch uses `dict.setdefault` (never unconditional
     overwrite) keyed by video_id when merging in the "new" entries: if a
@@ -474,9 +553,13 @@ def _patch_manifest_with_new_videos_if_configured(new_videos: list[Video]) -> No
     a video already tracked (with real, evolved activity_state) can never be
     regressed back to a freshly-discovered "Unknown" placeholder merely
     because two discovery runs both believed it was new.
+
+    `already_stored` holds videos discovery found but Video Master already had (the manifest was missing them): their entries mirror the stored record,
+    including content type, live status, actual start and backfill run id, so a manifest entry added here never hides a start the record already has.
     """
     bucket_name = os.environ.get("YOBI_HISTORY_BUCKET")
-    if not bucket_name or not new_videos:
+    already_stored = already_stored or []
+    if not bucket_name or not (new_videos or already_stored):
         return
     store = S3TrackingManifestStore(bucket_name)
     by_shard: dict[int, dict[str, ManifestEntry]] = {}
@@ -492,11 +575,23 @@ def _patch_manifest_with_new_videos_if_configured(new_videos: list[Video]) -> No
             title=video.title,
             thumbnail_url=video.thumbnail_url,
         )
+    stored_ids_by_shard: dict[int, set[str]] = {}
+    for video in already_stored:
+        shard = shard_for_video(video.video_id)
+        by_shard.setdefault(shard, {})[video.video_id] = _manifest_entry_from_stored(video)
+        stored_ids_by_shard.setdefault(shard, set()).add(video.video_id)
 
     for shard, new_entries_by_id in by_shard.items():
-        def _apply(entries: list[ManifestEntry], new_entries_by_id=new_entries_by_id) -> list[ManifestEntry]:
+        def _apply(
+            entries: list[ManifestEntry], new_entries_by_id=new_entries_by_id, stored_ids=stored_ids_by_shard.get(shard, set())
+        ) -> list[ManifestEntry]:
             merged = {entry.video_id: entry for entry in entries}
             for video_id, entry in new_entries_by_id.items():
+                if video_id in stored_ids and video_id not in merged and _get_stored_video is not None:
+                    # Called after this attempt's shard read, so a start or run id the record gained or lost since discovery's own read is not copied stale.
+                    current = _get_stored_video(video_id)
+                    if current is not None:
+                        entry = _manifest_entry_from_stored(current)
                 merged.setdefault(video_id, entry)
             return list(merged.values())
 
@@ -595,6 +690,8 @@ def _publish_manifest_if_configured(videos: list[Video]) -> None:
         publish_tracking_manifest(
             list(current.values()),
             S3TrackingManifestStore(bucket_name),
+            # F37: this listing can be minutes old; starts are re-read from Video Master as the shards are written.
+            **({} if _current_starts is None else {"current_starts": _current_starts}),
         )
     except Exception as exc:
         print(f"Warning: failed to publish tracking manifest ({type(exc).__name__}): {exc}")
