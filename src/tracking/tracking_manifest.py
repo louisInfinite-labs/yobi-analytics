@@ -20,6 +20,10 @@ MANIFEST_PREFIX = "catalog/current"
 # Parquet schema metadata key holding a value unique to one serialization (see serialize_manifest). Readers ignore it.
 _WRITE_ID_KEY = b"yobiWriteId"
 
+# S3 refuses a conditional write that lost a race with 412 PreconditionFailed, or with 409 ConditionalRequestConflict while another request on the
+# same key is still in flight. Both mean "read the object again, then decide" -- never "write the same payload again".
+S3_CONDITIONAL_WRITE_CONFLICT_CODES = frozenset({"PreconditionFailed", "412", "ConditionalRequestConflict", "409"})
+
 
 class TrackingManifestError(RuntimeError):
     """Raised when a tracking manifest cannot be read, written, or validated."""
@@ -354,7 +358,7 @@ class S3TrackingManifestStore:
                 **condition,
             )
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") in {"PreconditionFailed", "412"}:
+            if exc.response.get("Error", {}).get("Code") in S3_CONDITIONAL_WRITE_CONFLICT_CODES:
                 raise ManifestConflictError(
                     f"Shard {shard:02d} was modified concurrently (expected version {version!r})"
                 ) from exc

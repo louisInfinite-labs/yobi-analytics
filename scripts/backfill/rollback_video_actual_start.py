@@ -105,7 +105,9 @@ from scripts.backfill.backfill_video_actual_start import (  # noqa: E402
 )
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video  # noqa: E402
 from stores.video_ranking_store import VIDEO_RANKING_PREFIX  # noqa: E402
-from tracking.tracking_manifest import PATCH_SHARD_MAX_ATTEMPTS, ManifestEntry, patch_shard  # noqa: E402
+from tracking.tracking_manifest import (  # noqa: E402
+    PATCH_SHARD_MAX_ATTEMPTS, S3_CONDITIONAL_WRITE_CONFLICT_CODES, ManifestEntry, patch_shard,
+)
 from tracking.video_master import ACTUAL_START_BACKFILL_RUN_ATTR  # noqa: E402
 
 STATE_REMOVING = "removing"
@@ -495,13 +497,13 @@ def _published_keys(ranking_store: Any) -> list[str]:
 
 
 def _replace_published_result(ranking_store: Any, key: str, payload: dict[str, Any], version: str) -> bool:
-    """Write a corrected result only while the object is still the version it was corrected from. False when it is not."""
+    """Write a corrected result only while the object is still the version it was corrected from. False when it is not (412, or 409 while another write is in flight)."""
     try:
         ranking_store.s3_client.put_object(
             Bucket=ranking_store.bucket_name, Key=key, Body=json.dumps(payload).encode("utf-8"), ContentType="application/json", IfMatch=version
         )
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") in {"PreconditionFailed", "412"}:
+        if exc.response.get("Error", {}).get("Code") in S3_CONDITIONAL_WRITE_CONFLICT_CODES:
             return False
         raise
     return True

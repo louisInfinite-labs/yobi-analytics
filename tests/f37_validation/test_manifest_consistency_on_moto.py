@@ -6,8 +6,11 @@ rebuild, completion lifecycle, ranking reducer) into the window between one writ
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from urllib.parse import unquote
 from datetime import datetime, timezone
 
+import boto3
 import pytest
 
 from analytics import ranking_reducer
@@ -27,7 +30,7 @@ from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa:
 from tests.f37_validation.test_rollback_ownership_on_moto import (
     NO_START, TARGET, _accept, _confirm, _copy, _run, _set_manifest, _worker_run,
 )
-from tracking.tracking_manifest import manifest_key, patch_shard
+from tracking.tracking_manifest import PATCH_SHARD_MAX_ATTEMPTS, manifest_key, patch_shard
 from tracking.video_master import Video
 
 pytestmark = pytest.mark.usefixtures("frozen_clock", "no_waiting_time")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
@@ -448,3 +451,65 @@ def test_a_rollback_that_cannot_correct_a_published_result_is_not_reported_as_do
 def test_published_results_cover_every_manifest_shard():
     """Guard for the helpers above: the synthetic ids span more than one shard, so the fence is exercised across shards."""
     assert 1 < len({shard_for_video(video_id) for video_id in IDS}) <= HISTORY_SHARD_COUNT
+
+
+def _refuse_conditional_puts(monkeypatch, world, *, code: str, status: int, times: int | None, meanwhile=None) -> list[str]:
+    """Make S3 answer the rollback's conditional writes of published results with this error; returns the keys it was refused for.
+
+    `meanwhile(key)` runs right after a refusal, as a concurrent writer that got there first. `times=None` refuses every write."""
+    refused: list[str] = []
+    store_client = boto3.client("s3")  # the rollback's store builds its own client: give it one that carries the injection
+
+    def handler(params, **_kwargs):
+        """before-call: answer a conditional PutObject with the error instead of sending it."""
+        if "If-Match" not in params["headers"] or (times is not None and len(refused) >= times):
+            return None
+        key = unquote(params["url_path"]).split(f"{BUCKET}/", 1)[-1].lstrip("/")
+        refused.append(key)
+        if meanwhile is not None:
+            meanwhile(key)
+        error = {"Error": {"Code": code, "Message": "injected"}, "ResponseMetadata": {"HTTPStatusCode": status}}
+        return SimpleNamespace(status_code=status, headers={}, content=b""), error
+
+    store_client.meta.events.register("before-call.s3.PutObject", handler)
+    monkeypatch.setattr("stores.video_ranking_store.S3VideoRankingStore", lambda bucket, **kw: S3VideoRankingStore(bucket, s3_client=store_client, **kw))
+    return refused
+
+
+@pytest.mark.parametrize(("code", "status"), [("PreconditionFailed", 412), ("ConditionalRequestConflict", 409)])
+def test_a_refused_conditional_write_of_a_published_result_is_retried_from_the_current_object(world, tmp_path, monkeypatch, code, status):
+    """S3 answers 412, or 409 while another write to the key is in flight: the rollback reads the object again and corrects that, never sends its old copy."""
+    _backfill(world, tmp_path)
+    _observe_all(world, monkeypatch)
+    _build_rankings()
+
+    def concurrent_writer(key: str) -> None:
+        """Another writer changes the same published object before the rollback's retry."""
+        payload = json.loads(world.get_object(Bucket=BUCKET, Key=key)["Body"].read())
+        payload["concurrentMarker"] = key
+        world.put_object(Bucket=BUCKET, Key=key, Body=json.dumps(payload).encode("utf-8"), ContentType="application/json")
+
+    refused = _refuse_conditional_puts(monkeypatch, world, code=code, status=status, times=1, meanwhile=concurrent_writer)
+    assert _run(tmp_path, "--execute", "--yes") == 0 and _run(tmp_path, "--verify") == 0
+    assert len(refused) == 1
+    assert _public_ids() == set()
+    survivor = json.loads(world.get_object(Bucket=BUCKET, Key=refused[0])["Body"].read())
+    assert survivor["concurrentMarker"] == refused[0]  # the other writer's change was kept: the retry rebuilt from the current object
+
+
+@pytest.mark.parametrize(("code", "status"), [("PreconditionFailed", 412), ("ConditionalRequestConflict", 409)])
+def test_a_published_result_that_keeps_refusing_the_conditional_write_is_not_reported_as_done(world, tmp_path, monkeypatch, code, status):
+    """Every attempt is refused: the retries are bounded, nothing is overwritten, --execute and --verify fail, and a later run with S3 answering normally succeeds."""
+    _backfill(world, tmp_path)
+    _observe_all(world, monkeypatch)
+    _build_rankings()
+    keys = [item["Key"] for item in world.list_objects_v2(Bucket=BUCKET, Prefix="video-ranking/").get("Contents", ())]
+    before = {key: world.get_object(Bucket=BUCKET, Key=key)["Body"].read() for key in keys}
+
+    with monkeypatch.context() as patched:
+        refused = _refuse_conditional_puts(patched, world, code=code, status=status, times=None)
+        assert _run(tmp_path, "--execute", "--yes") == 1 and _run(tmp_path, "--verify") == 1
+    assert refused and len(refused) <= PATCH_SHARD_MAX_ATTEMPTS * len(keys)  # bounded: no object is tried more often than that
+    assert {key: world.get_object(Bucket=BUCKET, Key=key)["Body"].read() for key in keys} == before  # nothing was rewritten
+    assert _public_ids() == set(IDS)
+    assert _run(tmp_path, "--execute", "--yes") == 0 and _public_ids() == set()
