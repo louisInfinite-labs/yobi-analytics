@@ -1,21 +1,36 @@
-# F37 release plan (proposal; nothing here is deployed; last updated 2026-12-02)
+# F37 release plan (proposal; nothing here is deployed; last updated 2026-12-07)
 
 Each stage needs separate approval. The rule above all others: existing Production features must not regress. **F37 is not ready for Production**: the
-security and real-data checks below are open. Review results: [f37-security-review.md](f37-security-review.md). The 2026-12-01 fixes are on PR #176 after
-`292ad69`; nothing deployed includes them.
+security and real-data checks below are open. Review results: [f37-security-review.md](f37-security-review.md). PR #176 is merged into `develop`
+(2026-12-07, merge commit `026e7ba`); **merging deployed nothing**.
 Durable copies of the live packages, candidates and evidence are kept outside the repository, with a hash manifest.
 
-## State on 2026-12-01
+## State on 2026-12-07
 
 | Item | State |
 |---|---|
-| `develop` | `3526165` (PR #179 merged; tree `854cfbe`). A build of it matched Production byte for byte, 21 of 21 files (2026-11-30) |
-| F37 on GitHub | PR #176, **Draft, not merged, no independent review recorded**. CI results are on the pull request |
-| 2026-12-01 fixes | committed after `292ad69`: writer switch, backfill rollback ownership and verification, offset-less timestamps (F4), tests, documents |
+| `develop` | merge commit `026e7bae64bc268f7c3ace721561729377894364` (PR #176). Its `src` equals the reviewed head `896dae3`; the merge adds only the root `AGENTS.md`. CI of the head was green |
+| Review | an independent **AI** review of `896dae3` was supplied by the owner and its findings are resolved; no human review is recorded |
 | Production website | Hosting `da73b2a92d814483` (read 2026-11-30). F37 absent |
-| Test site | Hosting `ba349e0d76aa88a1`, F37 switched on, **synthetic data**; built before the 2026-12-01 fixes |
-| Production API and functions | nothing of F37 deployed |
-| IAM role policies | statements **inspected by the owner on 2026-12-02** (below); effective permissions **not verified**; the shared role is **not read-only** |
+| Test site | Hosting `ba349e0d76aa88a1` for the 2026-12-01 build; later Test results are in the readiness report. **Synthetic data** |
+| Production API and functions | nothing of F37 deployed except the public read route (see the 2026-12-03 record); writers not deployed, switch absent |
+| IAM role policies | statements **inspected by the owner on 2026-12-02**; effective permissions **not verified** (every read of IAM from the CLI user is denied); the shared role is **not read-only** |
+| Stage B packages | rebuilt from the merged source, hashes below; **not uploaded** |
+
+Outcomes of the 2026-12-07 local testing of the five Stage B packages (simulated AWS and synthetic data; they do not verify IAM, throttling or real data):
+
+- Manifest write protocol, writer consistency and Collector discovery probes, switch unset and `true`: 0 failures. A history worker whose `PutItem` is denied
+  keeps the stored date in both copies, fails the shard and fails again on a same-day retry (as designed).
+- Two comparisons against the live history worker failed in the earlier verification script ("write calls identical"). Cause: the history worker sends rows
+  that can still change live state as one conditional `PutItem` each (a batch cannot carry the condition), so the request counts differ **by design**; stored
+  data, external requests and read responses are identical. The check was replaced by measurable requirements, which run in CI:
+  `tests/f37_validation/test_history_worker_write_volume_on_moto.py` (one conditional put per livestream without a start and one batch request per 25 other rows; identical
+  write units and stored data; a completed livestream with its start goes back to the batch; a conflict costs one consistent re-read and one more put, bounded at three
+  attempts; a failing write stops the shard but reports what it wrote).
+- Realistic daily workload (read from the real history and tracking data, read only): about 14,943 rows a day, of which about 9,403 take the conditional put. The write
+  units are the same as a batch, but the requests are about 9,400 single requests instead of about 600 batches. **Throttling of this load on the real table is not
+  measured**: the table's maximum is 100 write units per second against about 15,000 per minute observed with no throttles, and that observation has not been
+  reconciled with the table's capacity mode. Treat it as an open risk for B0-2 and watch DynamoDB throttles in the gate.
 
 ## Safe sequence from here
 
@@ -26,9 +41,9 @@ Nothing here is authorized by this document. Do one step at a time; a failed pas
 
 | # | Step | Who / approval | Pass | Stop or undo |
 |---|---|---|---|---|
-| 1 | Commit and push the 2026-12-01 fixes to PR #176; CI | Git approval (given 2026-12-01) | CI green on the new head, with the four new test files in its list | fix on the branch, CI again |
+| 1 | Commit and push the 2026-12-01 fixes to PR #176; CI | **done** | CI green on the head, with the new test files in its list | fix on the branch, CI again |
 | 2 | Independent review of that head ([writer switch](f37-writer-switch.md), rollback, public route) | a reviewer who did not write it | findings resolved. The review must name the commit it covers | fix on the branch, CI again |
-| 3 | Merge PR #176 | owner | merged tree equals the CI-tested tree | revert on `develop`. Merging deploys nothing. From here **do not run `terraform apply` or package `src` for a deployment** without reading step 9 |
+| 3 | Merge PR #176 | **done 2026-12-07** (`026e7ba`) | merged tree equals the CI-tested tree | revert on `develop`. Merging deploys nothing. From here **do not run `terraform apply` or package `src` for a deployment** without reading step 9 |
 | 4 | IAM verification (P1), including the writers', toggle and backfill operator permissions | account administrator | every row `allowed`; any broad grant accepted by the owner | stop; add no permission without approval |
 | 5 | Stage A, gate A. **Recommended: a separate read-only function** ([plan](f37-stage-a-readonly-function.md), needs one administrator action); fallback: API code only on the shared function | Production API approval | the plan's steps 1 to 3, or [checklist](f37-stage-a-checklist.md) steps 0 to 4 | that document's "Rollback" |
 | 6 | Add the route and its limit (public at once), gates B and C | Production API approval for the route | the plan's steps 4 to 6, or checklist steps 5 to 7 | that document's "Rollback" |
@@ -278,19 +293,23 @@ rebuild the candidate); a version published for each function before its update;
 Windows: history-worker and ranking-reducer outside 17:30-18:30 JST; collector between discovery windows; lifecycle any time, then watch two 5-minute cycles.
 One function per window.
 
-CodeSha256 of the local builds of 2026-12-04 from this source (the manifest write protocol and the switch-independent guarded write included) on the saved
-2026-11-26 live packages.
-**Rebuild from the merged head before any upload** and compare. Every earlier build is outdated: never upload one (`9QHW...`, `tFBT...`, `/asu...`,
+CodeSha256 of the local builds of 2026-12-07 from the merged source (`develop` merge commit `026e7ba`; `src` equals the reviewed head `896dae3`: the manifest write
+protocol, the switch-independent guarded write, the Collector discovery fixes and the S3 409 conflict handling included) on the saved 2026-11-26 live packages.
+**Rebuild from the then-current head before any upload** and compare. Every earlier build is outdated: never upload one (`nMmy...`, `wSvI...`, `KFhK...`,
+`Q5DU...`, `SKgJ...` are the 2026-12-04 builds: they lack the Collector discovery fixes and the S3 409 handling; `9QHW...`, `tFBT...`, `/asu...`,
 `FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest; `om6s...`, `e02b...` keep a run id on a time the history writer also holds; `xRaF...`, `NdJC...`, `YgKS...`, `B4yt...`, `pYIn...` lack the manifest write protocol; `3wBy...`, `7Szy...` let a history worker with the switch off replace
 a start stored during its run).
 
 | Candidate | CodeSha256 |
 |---|---|
-| collector-b0 | `nMmyUa09lQBTFa+hd0aOLqw/EC6u5X7/cW+eRgRECac=` |
-| history-worker-b0 | `wSvIgLqc/Wc98is7cgFUjDC86SPUUH/GCH5Ya7BIFuw=` |
-| ranking-reducer-full | `KFhKr/NAC35YV2RhkkbWmzTWFKNvDV/DMLq+yV0Uqek=` |
-| history-worker-full | `Q5DUt2lxnk4jWWszztXtFXzeujqUMXH4cKtZ/dPvmsk=` |
-| livestream-lifecycle-full | `SKgJ/mZoRjIuo19JHS10r6ZnH8D3uC9ZoURRxAE4uLg=` |
+| collector-b0 | `r+HlinBzW0cPL1lK+D9y9i2HK7ATCwHK39+2ud0bR+I=` |
+| history-worker-b0 | `aW/7wCdE1dLoxYKQvXv8c6uCMvH/9HlAws3ddboOTuY=` |
+| ranking-reducer-full | `JItzrbNgxP/q6qH8lbJnR25IuZOnKWCLc+UhHRTORkg=` |
+| history-worker-full | `h8K1QOdGXhPyrarF7hZfNspEmwpOvdxwh+jeUzyMQBg=` |
+| livestream-lifecycle-full | `S8dIU8fHJj+fFH4KeS88875R7zqCq7lr574P6wKTQr4=` |
+
+These hashes are reproducible: building from `896dae3` and from `026e7ba` gave identical packages. The 2026-12-07 change that follows `026e7ba` (the write-volume test and
+documents only) touches no `src` file, so it does not change them; rebuild and compare anyway before an upload.
 
 The Stage B builder script is kept outside the repository.
 

@@ -207,6 +207,7 @@ jobs:
           tests/f37_validation/test_manifest_consistency_on_moto.py
           tests/f37_validation/test_writer_consistency_on_moto.py
           tests/f37_validation/test_collector_discovery_on_moto.py
+          tests/f37_validation/test_history_worker_write_volume_on_moto.py
           tests/f37_validation/test_rollback_evidence_on_moto.py
           tests/f37_validation/test_file_safety_on_moto.py
           tests/f37_validation/test_frozen_clock.py
