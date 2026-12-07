@@ -213,7 +213,8 @@ class LedgerEntry:
     """What a ledger knows about one (videoId, value).
 
     `run_ids`: every backfill run that tried to write it. `never_written`: each of those runs recorded that its conditional write was refused, so none
-    of them stored it. `kept`: an operator reviewed the unmarked copies of it and recorded that they stay."""
+    of them stored it. `kept`: an operator reviewed the unmarked copies of it and recorded that they stay. `recorded_at`: when the rollback recorded its
+    newest "removing" or "rolledBack" line for it (UTC), None when there is none or that line does not say."""
 
     video_id: str
     actual_start_at: str
@@ -221,6 +222,7 @@ class LedgerEntry:
     run_ids: frozenset[str] = frozenset()
     never_written: bool = False
     kept: bool = False
+    recorded_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -343,6 +345,9 @@ class Ledger:
                 raise LedgerError(f"line {number}: unknown state {state!r}")
             run_ids = previous.run_ids if previous else frozenset()
             kept = previous.kept if previous else False
+            recorded_at = previous.recorded_at if previous else None
+            if state in ("removing", "rolledBack"):
+                recorded_at = normalize_actual_start(record.get("recordedAt"))  # the same strict shape: ISO 8601 with an offset, in UTC
             if state == "keptByOperator":
                 kept, state = True, previous.state
             elif state in BACKFILL_STATES:
@@ -351,7 +356,7 @@ class Ledger:
                 # A later run's "rejected" or "failed" must not hide that this exact value was written (or that its removal had begun).
                 if previous and previous.state in ("written", "removing") and state in ("intent", "rejected", "failed"):
                     state = previous.state
-            found[key] = LedgerEntry(key[0], key[1], state, run_ids, False, kept)
+            found[key] = LedgerEntry(key[0], key[1], state, run_ids, False, kept, recorded_at)
         if not runs:
             raise LedgerError("the file is empty: not a ledger")
         if require_entries and not found:

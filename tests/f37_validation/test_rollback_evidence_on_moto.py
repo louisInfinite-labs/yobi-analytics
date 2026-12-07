@@ -20,6 +20,8 @@ from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa:
 )
 from tracking.tracking_manifest import S3TrackingManifestStore, patch_shard
 
+pytestmark = pytest.mark.usefixtures("no_waiting_time")  # these test what the rollback removes and checks, not its waiting time
+
 MODES = ([], ["--reconcile"], ["--verify"], ["--execute", "--yes"])
 TABLE = dynamodb_store.VIDEO_MASTER_TABLE
 RUN = {"record": "run", "ledger": "f37-actual-start", "schema": 1, "runId": "r1", "historyBucket": BUCKET, "videoMasterTable": TABLE}

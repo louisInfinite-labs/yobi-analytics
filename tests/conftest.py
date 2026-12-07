@@ -143,6 +143,17 @@ def actual_start_writes_on(monkeypatch):
 
 
 @pytest.fixture
+def no_waiting_time(monkeypatch):
+    """F37: the rollback's waiting time set to zero, for tests of what it removes and checks. The waiting time itself is tested at its real value in
+    tests/f37_validation/test_writer_consistency_on_moto.py."""
+    from datetime import timedelta
+
+    from scripts.backfill import rollback_video_actual_start as rollback
+
+    monkeypatch.setattr(rollback, "SETTLE_PERIOD", timedelta(0))
+
+
+@pytest.fixture
 def frozen_clock(monkeypatch):
     """The wall clock stands at 2026-12-01 12:00 Tokyo for application and test modules (tests that build videos on fixed dates use this)."""
     from tests.f37_validation import frozen_clock as clock

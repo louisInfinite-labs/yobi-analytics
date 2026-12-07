@@ -225,6 +225,18 @@ def upsert_videos(new_videos: list[Video], path: Path = DEFAULT_VIDEO_MASTER_PAT
     write_json_list(path, payload, store_name="Video Master", error_class=VideoMasterError)
 
 
+def insert_videos_if_absent(new_videos: list[Video], path: Path = DEFAULT_VIDEO_MASTER_PATH) -> list[Video]:
+    """Insert only the videos not already in the Video Master file; return the stored records of those that were already there (never replaces one)."""
+    existing = {video.video_id: video for video in load_videos(path)}
+    already_stored = [existing[video.video_id] for video in new_videos if video.video_id in existing]
+    fresh = [video for video in new_videos if video.video_id not in existing]
+    if fresh:
+        for video in fresh:
+            existing[video.video_id] = video
+        write_json_list(path, [_to_raw(video) for video in existing.values()], store_name="Video Master", error_class=VideoMasterError)
+    return already_stored
+
+
 def _parse_video(raw: dict) -> Video:
     """Convert a raw Video Master JSON record into a Video instance.
 

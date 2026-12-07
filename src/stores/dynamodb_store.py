@@ -204,6 +204,38 @@ def upsert_videos(videos: list[Video]) -> None:
         raise VideoMasterError(f"Failed to write to {VIDEO_MASTER_TABLE}: {exc}") from exc
 
 
+def insert_videos_if_absent(videos: list[Video]) -> list[Video]:
+    """Insert each video only if no Video Master row with its videoId exists yet; never replaces a stored row (F37 discovery data integrity).
+
+    Discovery decides a video is new from the tracking manifest, which can lag Video Master (a failed manifest patch), so a "new" video may already be stored
+    with its type, liveStatus and actualStartAt. Each put carries `attribute_not_exists(videoId)`, so the existence check and the write are one atomic step and
+    a concurrent writer cannot slip a row in between them. A rejected put is an existing-record case, never retried unconditionally: the stored row is re-read
+    (strongly consistent) and returned. If that row vanished in between (not expected), the conditional insert is attempted once more, still conditional.
+    Returns the stored records of the videos that were NOT inserted; raises VideoMasterError on any other failure.
+    """
+    if not videos:
+        return []
+    # Serialized up front so one invalid video rejects the whole batch instead of leaving the videos before it already written.
+    items = [(video, _video_to_item(video)) for video in videos]
+    table = _resource().Table(VIDEO_MASTER_TABLE)
+    existing: list[Video] = []
+    for video, item in items:
+        for _attempt in range(2):
+            try:
+                table.put_item(Item=item, ConditionExpression="attribute_not_exists(videoId)")
+                break
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise VideoMasterError(f"Failed to write to {VIDEO_MASTER_TABLE}: {exc}") from exc
+                stored = get_video_consistent(video.video_id)
+                if stored is not None:
+                    existing.append(stored)
+                    break
+        else:
+            raise VideoMasterError(f"Video {video.video_id!r} was neither insertable nor readable in {VIDEO_MASTER_TABLE}")
+    return existing
+
+
 def put_video_if_live_state_unchanged(
     video: Video, *, expected_live_status: str | None, expected_has_actual_start: bool, expected_backfill_run: str | None = None
 ) -> bool:

@@ -25,8 +25,8 @@ On this day dates a livestream only by its real start (`actualStartAt`). The bac
 1. **The start-preserving writer functions are live** (release plan stage B: B0 to B3). Older packages erase stored starts. `--execute` refuses without
    `--writers-deployed`; the flag is your confirmation, the script cannot check it. The packages must be built from code that keeps
    `actualStartBackfillRun` in Video Master **and in the tracking manifest**, or the rollback cannot prove which values are the backfill's and leaves them. Once starts exist, never return the collector or history worker to the
-   packages that are live today. The history worker must also be **storing starts** (its [writer switch](f37-writer-switch.md) on):
-   otherwise its batched write can replace a start the backfill writes between the worker's read and its write.
+   packages that are live today. The history worker package must hold the guarded write for every row that can be given a start (any build from this code;
+   it then keeps a backfill start whether or not its [writer switch](f37-writer-switch.md) is on).
 2. **Permissions** of the identity that runs it (not verified): on `YobiVideoMaster` `Scan` (also needed by the rollback's `--verify`), `Query` (and its
    `creatorId-index`), `UpdateItem`, and `GetItem` (the backfill reads each start again as it mirrors it; the rollback reads before and after); read and
    write of the tracking manifest objects in the history bucket; read of the YouTube key parameter. The rollback also needs, on the history bucket,
@@ -120,10 +120,11 @@ while that version holds, so a copy read before a removal is either judged by th
 more. An entry is recorded as rolled back only when all of this succeeded; a missing manifest shard stops its videos before anything is removed. This holds
 only for writer packages built from this code: older ones write the manifest without these checks.
 
-**What users are served.** On this day reads the published ranking results of the last three report dates. `--execute` removes the rolled-back dates from
-them (`publishedRowsCorrected`), then requires that no daily pipeline run holds the execution lock for those dates, then reads them again. If a run is in
-progress or any of this cannot be read or written, it ends `PARTIAL`: run it again after the pipeline finishes. `--verify` makes the same checks without
-writing. A response requested for an explicit older report date stays as published.
+**What users are served.** On this day reads the published ranking results of the last three report dates; `/videos/recent` also serves any older report
+date that is asked for. `--execute` removes the rolled-back dates from the results of **every** report date (`publishedRowsCorrected`), then requires that
+no daily pipeline run holds the execution lock for the last three dates, then reads all results again. If a run is in progress or any of this cannot be read
+or written, it ends `PARTIAL`: run it again after the pipeline finishes. `--verify` makes the same checks without writing. Both read every published result,
+so they take longer as results accumulate (not measured on real AWS).
 
 **Resolving ambiguous values.** Check each listed video. For those that stay, write a JSON list of `{"videoId", "actualStartAt"}` (the entries of
 `unprovenVideos` in the report that you reviewed) and record it. This writes only the ledger; it deletes nothing. It is refused unless every listed value is
@@ -135,11 +136,20 @@ python scripts\backfill\rollback_video_actual_start.py --ledger "$Run\ledger.jso
 
 If an ambiguous value must not stay, this tool will not remove it: that is a separate, manual decision.
 
-**A rollback is not finished when `--execute` reports `COMPLETE`.** The current writers cannot put a removed value back, but a writer function older than
-the guarded put still can, with a whole item it read before the removal. Required: after the next daily pipeline run the command with `--verify` (read only). Only `VERIFIED` (exit 0) finishes the rollback,
-and it is given only when the file is a valid ledger of this bucket and table, its last line is complete, every entry has a recorded rollback or acceptance,
-nothing of the ledger is still stored, nothing is ambiguous and the scan below finds nothing the file does not account for. On `NOT VERIFIED` it prints
-why. Verify **every ledger** that was used (the pilot's and each batch run's): one `--verify` covers one ledger.
+**The waiting time.** The current writers cannot put a removed value back, but a writer function older than the guarded put still can, with a whole item
+it read before the removal, and it may do so after every check has passed. So no command reports success until **30 minutes** (twice the 15 minutes AWS lets
+a function run) after the newest removal the ledger records: until then `--execute` ends `NOT FINAL` and `--verify` `NOT VERIFIED` (both exit 1), naming the
+time from which success is possible. A value stored back in the meantime is found by the later run; removing it again starts the waiting time again. There is
+no option that skips it, and a ledger line without a recorded time counts as not waited out (`--execute` records one).
+
+Required: after that time, and again after the next daily pipeline, run the command with `--verify` (read only). Only `VERIFIED` (exit 0) finishes the
+rollback, and it is given only when the file is a valid ledger of this bucket and table, its last line is complete, every entry has a recorded rollback or
+acceptance, the waiting time is over, nothing of the ledger is still stored or published, nothing is ambiguous and the scan below finds nothing the file does
+not account for. On `NOT VERIFIED` it prints why. Verify **every ledger** that was used (the pilot's and each batch run's): one `--verify` covers one ledger.
+
+**Required operator protection.** The waiting time covers writer functions only. No check can bound or detect a process outside them that has not written
+yet. From the start of a rollback, do not run, and stop if running: a backfill from an older checkout or with a checkpoint saved before the rollback; any
+migration, seed or maintenance script that writes whole Video Master items or manifest shards from data read or saved before the rollback.
 
 **The verification scan.** `--verify` reads all of Video Master (a strongly consistent scan, paced by `--max-reads-per-second`; at the default and the table
 size below about five minutes) and all 16 manifest shards, looking for starts that carry a backfill run id:
@@ -180,8 +190,9 @@ size below about five minutes) and all 16 manifest shards, looking for starts th
     against a writer function, a person editing the file, or another computer working on a copy; use one ledger per run folder and keep it there.
     Two names of one file (a link, another spelling) share the lock; two hard links to one file do not, and neither do two spellings that differ only
     in case on a case-insensitive file system other than Windows.
-- `PARTIAL` (exit 1): a read, removal, manifest write or published-result step failed, or the daily pipeline was running. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`), so a
+- `PARTIAL` (exit 1): a read, removal, manifest write or published-result step failed, or the daily pipeline was running. Run the same command again; progress is recorded in the ledger (`removing`, `rolledBack`, each with its time), so a
   stopped run is finished and a repeated one changes nothing.
+- `NOT FINAL` (exit 1): everything checked is clean, the waiting time is not over. Nothing needs to be done before the named time.
 - A line cut off by a stopped process is ignored and repaired by `--execute`; until then `--verify` refuses. Any other damaged line stops the tool before it
   reads or writes data.
 - A switched-on writer may observe a removed start again: switch the writers off first if the field must

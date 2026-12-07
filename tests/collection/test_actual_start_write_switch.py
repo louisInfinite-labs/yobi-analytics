@@ -1,9 +1,11 @@
 """F37 writer switch (moto only, no network): storing a NEW actualStartAt happens only when the function's YOBI_ACTUAL_START_WRITES is exactly "true".
 
-Off (the default) must be the behaviour from before F37: the same batched writes, no conditional put, no start added anywhere; a start already stored is
-still kept."""
+Off (the default): no start is added anywhere and a start already stored is still kept. The switch says nothing about the other writers, so a row that
+another writer could give a start to takes the conditional put either way."""
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 import boto3
 import pytest
@@ -15,7 +17,7 @@ from stores import dynamodb_store
 from stores.history_store import shard_for_video
 from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
 from tests.tracking.test_livestream_lifecycle import _live_then_vanish, _probe, dynamo, world  # noqa: F401  (the lifecycle harness)
-from tracking.tracking_manifest import S3TrackingManifestStore
+from tracking.tracking_manifest import S3TrackingManifestStore, patch_shard
 from tracking.video_master import ACTUAL_START_WRITES_ENV, Video, VideoMasterError, actual_start_writes_enabled
 
 pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
@@ -84,8 +86,8 @@ def _manifest_start() -> str | None:
 
 
 @pytest.mark.parametrize("value", [None, "false", "TRUE"])
-def test_switched_off_the_daily_run_stores_no_start_and_writes_as_before(bucket, monkeypatch, value):
-    """One batched write, nothing in Video Master or the manifest; the scheduler update itself is still applied."""
+def test_switched_off_the_daily_run_stores_no_start(bucket, monkeypatch, value):
+    """Nothing in Video Master or the manifest; the scheduler update itself is still applied, by the conditional put for this undated livestream."""
     _set(monkeypatch, value)
     dynamodb_store.upsert_videos([_stream()])
     publish_manifest_from_master(bucket)
@@ -93,7 +95,7 @@ def test_switched_off_the_daily_run_stores_no_start_and_writes_as_before(bucket,
     operations = _daily_run(bucket, monkeypatch)
 
     after = dynamodb_store.get_video("ls-switch")
-    assert operations == ["BatchWriteItem"]
+    assert operations == ["PutItem"]
     assert after.actual_start_at is None and after.snapshot_count == 1
     assert _manifest_start() is None
 
@@ -127,8 +129,9 @@ class _StoreWithoutGuard:
     """Stands for a store module lacking the guarded methods."""
 
 
-def test_switched_off_a_store_without_the_guarded_methods_is_not_refused(monkeypatch):
-    """The deployment check matters only when the guarded write will be used; switched on it still refuses an old store module."""
+@pytest.mark.parametrize("value", [None, "true"])
+def test_a_store_module_without_the_guarded_methods_is_refused_whatever_the_switch_says(monkeypatch, value):
+    """Another writer's start must never be replaced, so the deployment check does not depend on this worker's switch."""
     import types
 
     from collection.history_worker import VideoMasterStoreMismatchError
@@ -136,11 +139,9 @@ def test_switched_off_a_store_without_the_guarded_methods_is_not_refused(monkeyp
     old = types.ModuleType("stores.dynamodb_store")
     with pytest.raises(VideoMasterStoreMismatchError):
         require_conditional_write_support(old)
-    _set(monkeypatch, None)
+    _set(monkeypatch, value)
     from collection.history_worker import _write_scheduler_updates
 
-    assert _write_scheduler_updates([], video_master_store=old) == []
-    _set(monkeypatch, "true")
     with pytest.raises(VideoMasterStoreMismatchError):
         _write_scheduler_updates([], video_master_store=old)
 
@@ -170,14 +171,17 @@ def test_switched_off_an_observed_start_never_reaches_the_manifest_even_without_
     assert _manifest_start() is None
 
 
-@pytest.mark.parametrize("value", ["true"])
+@pytest.mark.parametrize("value", [None, "true"])
 def test_rows_written_before_a_failed_conditional_put_still_reach_the_manifest(bucket, monkeypatch, value):
     """A throttled guarded write fails the shard; the rows the batch already wrote are mirrored first, because a retry skips them."""
     _set(monkeypatch, value)
     plain_id = next(f"up-{n}" for n in range(10_000) if shard_for_video(f"up-{n}") == shard_for_video("ls-switch"))
-    plain = Video(video_id=plain_id, creator_id=CREATOR, title="u", published_at="2026-11-24T09:00:00+00:00", activity_state="Hot", topic="chatting")
+    plain = Video(video_id=plain_id, creator_id=CREATOR, title="u", published_at="2026-11-24T09:00:00+00:00", activity_state="Hot", content_type="upload",
+                  topic="chatting")  # an upload can never be given a start, so it goes out in the batch
     dynamodb_store.upsert_videos([_stream(), plain])
     publish_manifest_from_master(bucket)
+    patch_shard(S3TrackingManifestStore(BUCKET), shard_for_video(plain_id), lambda entries: [
+        replace(e, content_type=None) if e.video_id == plain_id else e for e in entries])  # so the manifest patch is visible
 
     def throttled(*args, **kwargs):
         """The conditional write is refused by the table."""

@@ -149,8 +149,7 @@ def collect_history_shard(
     """
     _validate_shard(shard)
     record_starts = actual_start_writes_enabled()
-    if record_starts:
-        require_conditional_write_support(video_master_store)
+    require_conditional_write_support(video_master_store)  # whatever the switch says: another writer's start must never be replaced
     entries = manifest_store.read_shard(shard)
     _reject_wrong_shard_entries(entries, shard=shard)
     active_entries = [entry for entry in entries if entry.active]
@@ -633,6 +632,14 @@ def _live_state_can_still_change(existing: Video, update: Video) -> bool:
     return not (existing.live_status == "completed" and existing.actual_start_at is not None)
 
 
+def _start_can_arrive(existing: Video) -> bool:
+    """Whether another writer could give this row its start between this worker's read and its put, whatever this worker's own switch says.
+
+    Only a row without a start can be given one, and only a livestream: one already classified so, or one still unclassified that can become one.
+    """
+    return existing.actual_start_at is None and existing.content_type in (None, "live")
+
+
 def _write_scheduler_updates(
     baselines: list[tuple[Video, Video]],
     *,
@@ -643,25 +650,23 @@ def _write_scheduler_updates(
     """Write each scheduler update and return the ones that were applied (what the manifest must mirror). They are also added to `applied` as they
     land, so a caller still knows them when a later write raises.
 
-    Updates that no other writer can touch go out in the same one batched put as always. A livestream whose status or start can still be written by
-    the completion lifecycle or the backfill goes through the store's conditional put, so a write that landed between this worker's read and its put
-    is never silently replaced (see _put_livestream_update). A store without that conditional put (a test double implementing only get_video and
-    upsert_videos) keeps the plain batch for everything: behaviour unchanged. No YouTube call is involved at any point.
+    Updates that no other writer can touch go out in the same one batched put as always. A row another writer can still change under this one goes
+    through the store's conditional put, so a write that landed between this worker's read and its put is never silently replaced (see
+    _put_livestream_update). A store without that conditional put (a test double implementing only get_video and upsert_videos) keeps the plain batch
+    for everything; the deployed store module is refused without it. No YouTube call is involved at any point.
 
-    With the writer switch off (actual_start_writes_enabled) updates go out in that batch, as before F37, except a row carrying a backfill run id: the
-    completion lifecycle or the rollback can remove that id whatever this worker's own switch says, so it always takes the conditional put. Switch this
-    function on before any other writer of starts (completion lifecycle, backfill) and off after them, so a start they write is always protected.
+    Those rows are: one that can be given a start meanwhile (_start_can_arrive: the completion lifecycle, the backfill), a livestream whose status can
+    still change (_live_state_can_still_change) and one carrying a backfill run id (the lifecycle or the rollback can remove it). The writer switch
+    (actual_start_writes_enabled) decides only whether this worker records starts of its own, never how it writes: it says nothing about the others.
     """
     applied = [] if applied is None else applied
-    record_starts = actual_start_writes_enabled()
-    if record_starts:
-        require_conditional_write_support(video_master_store)
+    require_conditional_write_support(video_master_store)
     guarded_put = getattr(video_master_store, "put_video_if_live_state_unchanged", None)
     plain: list[Video] = []
     guarded: list[tuple[Video, Video]] = []
     for existing, update in baselines:
         marked = existing.actual_start_backfill_run is not None
-        if guarded_put is not None and (marked or (record_starts and _live_state_can_still_change(existing, update))):
+        if guarded_put is not None and (marked or _start_can_arrive(existing) or _live_state_can_still_change(existing, update)):
             guarded.append((existing, update))
         else:
             plain.append(update)

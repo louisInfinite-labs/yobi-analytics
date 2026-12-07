@@ -30,11 +30,19 @@ while that version holds: its write either lands before this one (and is judged 
 Video Master is read once more: a removed value stored again is a failure. Nothing is recorded as rolled back unless both succeeded; a missing shard cannot
 be written this way, so its videos are left untouched.
 
-What users are served. The published per-creator ranking results of the report dates the public reads fall back over still carry the removed dates.
---execute rewrites those rows with what Video Master holds now, then requires that no daily pipeline run holds the execution lock for those dates (a
-ranking build that read the manifest earlier could still publish the old date) and then reads the results again. If the lock is held or cannot be read, or
-any removed date is still published, the run ends PARTIAL. --verify makes the same checks without writing. Results requested for an explicit older report
-date stay as they were published.
+What users are served. Published per-creator ranking results still carry the removed dates, and a public read can ask for any report date. --execute
+rewrites those rows, in the results of every report date, with what Video Master holds now, then requires that no daily pipeline run holds the execution
+lock for the dates the public reads fall back over (a ranking build that read the manifest earlier could still publish the old date) and then reads the
+results again. If the lock is held or cannot be read, or any removed date is still published, the run ends PARTIAL. --verify makes the same checks
+without writing. Every published result is read, so both take longer as results accumulate.
+
+The waiting time. A writer function older than the guarded put can store a whole item, a manifest copy or a ranking built from them, all read before a
+removal, after every check above has passed. No check can see a write that has not happened, so neither --execute nor --verify reports success until
+SETTLE_PERIOD (30 minutes: twice the 15 minutes AWS lets a function run) has passed since the newest removal the ledger records; until then --execute ends
+NOT FINAL (exit 1). A late write is found by the --verify run after the waiting time; removing it again starts the waiting time again. The ledger records
+the times, so a rollback line without one counts as not waited out. There is no option that skips the waiting time.
+It covers writer functions only. Nothing bounds a process outside them: while a rollback is not VERIFIED, and for these videos afterwards, do not run a
+backfill from an older checkout, or any script that writes whole Video Master items or manifest shards from data read or saved before the rollback.
 
 Ambiguous copies are resolved by a person: check them, then list the ones that stay in a file and record that with --accept-kept. Nothing is deleted by
 that; a copy with the recorded value and this ledger's run id is still removed by --execute whatever was accepted.
@@ -43,12 +51,13 @@ Progress is recorded in the same ledger ("removing" before a change, "rolledBack
 and running it again changes nothing more.
 
 --verify (read only) is the only thing that finishes a rollback. It succeeds only if the file is a valid ledger of this bucket and table with an
-unbroken last line, every entry has a recorded rollback or acceptance, nothing of this ledger is still stored or published and nothing is ambiguous. It also scans
+unbroken last line, every entry has a recorded rollback or acceptance, nothing of this ledger is still stored or published, nothing is ambiguous and the
+waiting time is over. It also scans
 all of Video Master and every manifest shard for values carrying any backfill run id: one of this ledger's runs on a video the ledger does not list
 means lines are missing; a run the ledger does not know means this file is not all the evidence (roll back and verify that run's ledger, or, if its values
-are meant to stay, name it with --other-run). An --execute run is never final by itself: a writer function older than the guarded put can still store a
-whole item it read before the removal, so run --verify after the next daily pipeline, and repeat --execute and --verify until it reports VERIFIED. A
-ledger covers only its own runs: verify every ledger used. Not detectable: a value that has lost its run id AND whose ledger lines are gone.
+are meant to stay, name it with --other-run). An --execute run that removes anything is never final by itself: after the waiting time run --verify, again
+after the next daily pipeline, and repeat --execute and --verify until it reports VERIFIED. A ledger covers only its own runs: verify every ledger used.
+Not detectable: a value that has lost its run id AND whose ledger lines are gone.
 
 What it does not undo: starts a switched-on writer function observes itself (switch the writers off first if the field must stay absent). Run it while no
 backfill is running and outside the daily pipeline. Last resort for data loss: DynamoDB point-in-time recovery into a new table.
@@ -58,8 +67,9 @@ Safety: dry run by default (reads only the ledger); --reconcile and --verify als
 this Video Master table; --execute and --verify also list and read the published ranking results (--execute writes them) and read the execution-lock table; reads and writes are paced; one rollback or backfill at a time per ledger (--execute, --accept-kept and --verify hold a lock on it
 and a second process is turned away); --report-file may replace only an earlier report, never a ledger, a checkpoint, the --accept-kept file or any other file.
 
-Exit codes: 0 dry run, or nothing failed and nothing ambiguous (--verify: VERIFIED); 1 PARTIAL (something failed: re-run), NEEDS REVIEW (ambiguous
-copies were left) or NOT VERIFIED; 2 a guard refused to start, including a file that is not a usable ledger.
+Exit codes: 0 dry run, or nothing failed, nothing ambiguous and (--execute) the waiting time over (--verify: VERIFIED); 1 PARTIAL (something failed:
+re-run), NEEDS REVIEW (ambiguous copies were left), NOT FINAL (the waiting time is not over) or NOT VERIFIED; 2 a guard refused to start, including a
+file that is not a usable ledger.
 """
 
 from __future__ import annotations
@@ -70,7 +80,7 @@ import os
 import sys
 from collections import Counter
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -108,7 +118,13 @@ STATUS_PARTIAL = "PARTIAL (re-run --execute)"
 STATUS_NEEDS_REVIEW = "NEEDS REVIEW (ambiguous values were left in place)"
 STATUS_VERIFIED = "VERIFIED (nothing of this ledger is left to remove)"
 STATUS_NOT_VERIFIED = "NOT VERIFIED"
-NOT_FINAL_NOTE = "Not final yet: after the next daily pipeline run --verify."
+STATUS_SETTLING = "NOT FINAL (a writer that read before a removal may still be running)"
+NOT_FINAL_NOTE = "Not final yet: after the waiting time, and again after the next daily pipeline, run --verify."
+
+# The longest AWS lets a Lambda function run, so the longest a writer function can hold a value it read before a removal.
+WRITER_MAX_RUNTIME = timedelta(seconds=900)
+# Success is reported only after two of them: a value a late writer stored back is found by then, and so is whatever a pipeline step built from it.
+SETTLE_PERIOD = 2 * WRITER_MAX_RUNTIME
 
 _OUTCOMES = ("removed", "otherRun", "independent", "kept", "reobserved", "alreadyRolledBack", "alreadyGone", "notLanded")
 
@@ -239,6 +255,30 @@ def decide(entry: LedgerEntry, master: StoredStart, manifest: StoredStart) -> De
     return Decision(outcome, remove_master, clear_manifest, settled, ambiguous, drop_run)
 
 
+def _progress(entries: Iterable[LedgerEntry], state: str) -> list[dict[str, str]]:
+    """The ledger lines recording this progress now. The time is what the waiting time is counted from (see settle_gap)."""
+    moment = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return [{"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": state, "recordedAt": moment} for e in entries]
+
+
+def settle_gap(entries: Iterable[LedgerEntry], *, now: datetime | None = None) -> str | None:
+    """Why no success can be reported yet although every check passes now; None once the waiting time is over.
+
+    A writer without the guarded put can store a whole item it read before a removal, after every check made here. No read can see a write that has not
+    happened, so success waits until every function invocation that could hold such a value has ended: SETTLE_PERIOD after the newest recorded removal.
+    A removal whose ledger line has no time cannot be shown to have waited."""
+    removed = [entry for entry in entries if entry.state in (STATE_REMOVING, STATE_ROLLED_BACK)]
+    if not removed:
+        return None
+    untimed = sum(entry.recorded_at is None for entry in removed)
+    if untimed:
+        return f"{untimed} removal(s) have no recorded time, so the waiting time cannot be shown to be over: run --execute"
+    final_at = max(datetime.fromisoformat(entry.recorded_at) for entry in removed) + SETTLE_PERIOD
+    if (now or datetime.now(timezone.utc)) >= final_at:
+        return None
+    return f"a writer that read a value before its removal can still store it: success can be reported from {final_at.isoformat()}; run --verify then"
+
+
 def _patch_manifest_copies(
     manifest_store: Any, shard: int, targets: dict[str, list[ManifestTarget]], *, read: Callable[[str], StoredStart],
     patch: Callable[..., Any], read_pacer: Pacer | None,
@@ -355,8 +395,7 @@ def run_rollback(
             summary["pendingChanges"] += sum(d.changes_stored_data for *_rest, d in decided)
             continue
         if ledger is not None:  # recorded BEFORE the changes: a stopped run still knows these are its own to finish
-            ledger.append({"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": STATE_REMOVING}
-                          for e, _stored, _copy, d in decided if d.remove_master or d.clear_manifest)
+            ledger.append(_progress((e for e, _stored, _copy, d in decided if d.remove_master or d.clear_manifest), STATE_REMOVING))
         targets: dict[str, list[ManifestTarget]] = {}
         fence: set[str] = set()  # videos whose shard write must succeed before anything about them counts as done
         done: list[LedgerEntry] = []
@@ -375,9 +414,11 @@ def run_rollback(
             change = "clear" if decision.clear_manifest else "dropRunId" if decision.drop_manifest_run else None
             restore = entry.state == STATE_REMOVING and stored == StoredStart(entry.actual_start_at, None) and copy.value is None
             targets.setdefault(entry.video_id, []).append(ManifestTarget(entry.actual_start_at, entry.run_ids, change, restore))
-            if decision.remove_master or change or restore or decision.settled:
+            # A rollback recorded without its time is recorded again, so the waiting time can be counted from now.
+            untimed = entry.state == STATE_ROLLED_BACK and entry.recorded_at is None and not decision.ambiguous
+            if decision.remove_master or change or restore or decision.settled or untimed:
                 fence.add(entry.video_id)
-            if decision.settled:
+            if decision.settled or untimed:
                 done.append(entry)
         if fence:
             fenced = {video_id: targets[video_id] for video_id in fence}
@@ -409,7 +450,7 @@ def run_rollback(
                         conflicts.add(video_id)
                 done = [entry for entry in done if entry.video_id not in conflicts]
         if ledger is not None:
-            ledger.append({"videoId": e.video_id, "actualStartAt": e.actual_start_at, "state": STATE_ROLLED_BACK} for e in done)
+            ledger.append(_progress(done, STATE_ROLLED_BACK))
 
     for name in _OUTCOMES:
         summary[name] = outcomes[name]
@@ -446,10 +487,10 @@ def running_pipeline_dates(dates: Iterable[date], *, table: Any = None, now: dat
     return running
 
 
-def _published_keys(ranking_store: Any, report_date: date) -> list[str]:
-    """Every published ranking object of one report date."""
+def _published_keys(ranking_store: Any) -> list[str]:
+    """Every published ranking object of every report date: a public read can ask for any of them by its date."""
     paginator = ranking_store.s3_client.get_paginator("list_objects_v2")
-    pages = paginator.paginate(Bucket=ranking_store.bucket_name, Prefix=f"{VIDEO_RANKING_PREFIX}/date={report_date.isoformat()}/")
+    pages = paginator.paginate(Bucket=ranking_store.bucket_name, Prefix=f"{VIDEO_RANKING_PREFIX}/date=")
     return [item["Key"] for page in pages for item in page.get("Contents", ())]
 
 
@@ -470,7 +511,8 @@ def published_removed_starts(
     entries: Iterable[LedgerEntry], *, manifest_store: Any, ranking_store: Any, read: Callable[[str], StoredStart] = read_start,
     read_pacer: Pacer | None = None, correct: bool = False,
 ) -> tuple[int, set[str]]:
-    """Find, and with correct=True replace, published ranking rows that still show a value of this ledger which nothing stored stands behind.
+    """Find, and with correct=True replace, published ranking rows, of every report date, that still show a value of this ledger which nothing stored
+    stands behind.
 
     A shown value is backed when Video Master holds it now, or the manifest holds it without a run id of this ledger. An unbacked row takes what Video
     Master holds (usually nothing, so the video is served as undated). Returns (rows corrected, videoIds still showing an unbacked value). Raises when
@@ -499,28 +541,27 @@ def published_removed_starts(
 
     corrected = 0
     left: set[str] = set()
-    for report_date in public_report_dates():
-        for key in _published_keys(ranking_store, report_date):
-            for _attempt in range(PATCH_SHARD_MAX_ATTEMPTS):
-                response = ranking_store.s3_client.get_object(Bucket=ranking_store.bucket_name, Key=key)
-                payload = json.loads(response["Body"].read())
-                wrong = []
-                for row in payload.get("videos", ()):
-                    shown = row.get("actualStartAt")
-                    if shown is not None and shown in values.get(row.get("videoId"), ()):
-                        master = unbacked(row["videoId"], shown)
-                        if master is not None:
-                            wrong.append((row, master))
-                if not wrong or not correct:
-                    left.update(row["videoId"] for row, _master in wrong)
-                    break
-                for row, master in wrong:
-                    row["actualStartAt"] = master.value
-                if _replace_published_result(ranking_store, key, payload, response["ETag"]):
-                    corrected += len(wrong)
-                    break
-            else:  # the object kept changing under the correction
+    for key in _published_keys(ranking_store):
+        for _attempt in range(PATCH_SHARD_MAX_ATTEMPTS):
+            response = ranking_store.s3_client.get_object(Bucket=ranking_store.bucket_name, Key=key)
+            payload = json.loads(response["Body"].read())
+            wrong = []
+            for row in payload.get("videos", ()):
+                shown = row.get("actualStartAt")
+                if shown is not None and shown in values.get(row.get("videoId"), ()):
+                    master = unbacked(row["videoId"], shown)
+                    if master is not None:
+                        wrong.append((row, master))
+            if not wrong or not correct:
                 left.update(row["videoId"] for row, _master in wrong)
+                break
+            for row, master in wrong:
+                row["actualStartAt"] = master.value
+            if _replace_published_result(ranking_store, key, payload, response["ETag"]):
+                corrected += len(wrong)
+                break
+        else:  # the object kept changing under the correction
+            left.update(row["videoId"] for row, _master in wrong)
     return corrected, left
 
 
@@ -556,6 +597,7 @@ def public_gaps(
 
 def verification_gaps(summary: dict[str, Any], entries: Iterable[LedgerEntry], *, unfinished_line: bool) -> list[str]:
     """Why this ledger's rollback cannot be called finished; empty when it can. `summary` is a run_rollback(execute=False) result."""
+    entries = list(entries)
     reasons = []
     if summary["failed"] or summary["manifestFailed"]:
         reasons.append(f"{summary['failed'] + summary['manifestFailed']} read(s) failed: run --verify again")
@@ -568,6 +610,9 @@ def verification_gaps(summary: dict[str, Any], entries: Iterable[LedgerEntry], *
         reasons.append(f"{unrecorded} entr(ies) have no recorded rollback: run --execute")
     if unfinished_line:
         reasons.append("the ledger's last line is unfinished: run --execute, which repairs it")
+    waiting = settle_gap(entries)
+    if waiting:
+        reasons.append(waiting)
     return reasons
 
 
@@ -753,6 +798,12 @@ def _run(args: argparse.Namespace, ledger_path: Path, bucket_name: str, *, accep
         summary["publishedRowsCorrected"] = corrected
         if args.execute and public:
             clean, summary["status"], summary["notVerifiedReasons"] = False, STATUS_PARTIAL, public
+    if args.execute:
+        waiting = settle_gap(Ledger.load(ledger_path).entries.values())  # as recorded now, by this run included
+        if waiting:
+            if clean:
+                clean, summary["status"] = False, STATUS_SETTLING
+            summary["notVerifiedReasons"] = [*summary.get("notVerifiedReasons", ()), waiting]
     if args.verify:
         reasons = verification_gaps(summary, entries, unfinished_line=loaded.unfinished_line) + public
         try:

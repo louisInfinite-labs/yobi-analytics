@@ -48,14 +48,14 @@ def _run(package: Path, tmp_path: Path, switch: str | None) -> dict:
 
 @pytest.mark.parametrize("switch", [None, "", "false", "TRUE", "1"])
 def test_a_deployed_package_without_the_switch_stores_no_start(package, tmp_path, switch):
-    """Both writers run and do their work: nothing gains a start, anywhere; the one stored before is kept; the writes are the old kind."""
+    """Both writers run and do their work: nothing gains a start, anywhere; the one stored before is kept."""
     report = _run(package, tmp_path, switch)
 
     assert report["masterStarts"] == {"stored": STORED}
     assert report["manifestStarts"] == {"stored": STORED}
     assert report["masterMarks"] == []
     assert set(report["snapshotCounts"].values()) == {1}  # the daily run really processed every video
-    assert report["dailyWrites"] == ["BatchWriteItem"]  # no conditional put, so no dynamodb:PutItem item write of F37
+    assert report["dailyWrites"] == ["BatchWriteItem", "PutItem"]  # rows that could be given a start meanwhile take the conditional put, switch or not
     assert report["completed"] == ["v1"] and report["completedStatus"] == "completed"
     assert report["lifecycleWrites"] == ["UpdateItem"]
 

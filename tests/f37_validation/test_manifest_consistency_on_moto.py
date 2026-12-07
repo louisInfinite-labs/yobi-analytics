@@ -30,7 +30,7 @@ from tests.f37_validation.test_rollback_ownership_on_moto import (
 from tracking.tracking_manifest import manifest_key, patch_shard
 from tracking.video_master import Video
 
-pytestmark = pytest.mark.usefixtures("frozen_clock")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
+pytestmark = pytest.mark.usefixtures("frozen_clock", "no_waiting_time")  # the tests build videos on fixed dates: the clock stands still on the day they were written against
 
 GONE = (None, None)
 

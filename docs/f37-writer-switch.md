@@ -18,7 +18,8 @@ It protects only packages built from this code. Commits up to `292ad69` do **not
 
 | Function | Off | On |
 |---|---|---|
-| history worker | stores no new start, not in Video Master and not in the manifest; one batched write as today, except a row carrying a backfill run id, which still takes the conditional put (`dynamodb:PutItem`; no such row exists before a backfill); the guarded-write deployment check does not run | F37 behaviour: starts stored, conditional put for unfinished or undated livestreams |
+| history worker | stores no new start, not in Video Master and not in the manifest; **writes exactly as when on** (below) | F37 behaviour: starts stored |
+| history worker, how it writes (switch on or off) | conditional put (`dynamodb:PutItem`, one write unit per row) for a livestream without a start or still unfinished, a video not yet classified, and a row carrying a backfill run id; everything else in the batched write. The guarded-write deployment check always runs | same |
 | completion lifecycle | completes the stream exactly as today | adds the start in the same update |
 | collector, ranking reducer | no switch: they only keep and pass on stored starts | same |
 | API | no switch: Stage A has no writer | same |
@@ -28,8 +29,12 @@ It protects only packages built from this code. Commits up to `292ad69` do **not
 protects collected data when the switch is off. The start is never changed; the one exception for the id: when the manifest holds the same start without
 it, the history worker writes both copies without it, so the rollback keeps the value ([backfill plan](f37-backfill-plan.md), "Rollback").
 
-**Order matters.** On: history worker first, then lifecycle, then any backfill. Off: backfill finished or stopped, lifecycle, then history worker. The
-history worker's batched write (switch off) can replace a start that another writer stores between its read and its write.
+**What the switch does not do.** It decides only whether a function records starts of its own. It says nothing about the other writers, so the history
+worker's protection against them does not depend on it: a start or completion that the lifecycle or a backfill stores between the worker's read and its
+write is kept with the switch off too. The history worker **live today** has no such protection and drops the field altogether: no lifecycle switch and no
+backfill before B0-2 or B2 is deployed.
+
+**Order.** On: history worker first, then lifecycle, then any backfill. Off: backfill finished or stopped, lifecycle, then history worker.
 
 ## Changed files
 
@@ -37,7 +42,7 @@ history worker's batched write (switch off) can replace a start that another wri
 |---|---|
 | `src/tracking/video_master.py` | the switch function |
 | `src/collection/history_worker.py` | gates observation, retry recovery, deployment check and the guarded write |
-| `src/api/history_worker_handler.py` | deployment check only when on |
+| `src/api/history_worker_handler.py` | deployment check on every shard run |
 | `src/tracking/livestream_lifecycle.py` | passes a start only when on |
 | `scripts/backfill/backfill_video_actual_start.py` | help text of `--writers-deployed` |
 | `tests/collection/test_actual_start_write_switch.py` | switch behaviour on the source (new) |
@@ -48,10 +53,11 @@ history worker's batched write (switch off) can replace a start that another wri
 
 | Check | Result |
 |---|---|
-| Package test: first-party files copied by the packager's own step; both writer entry points run in a separate process that imports nothing from the checkout; YouTube and Holodex fakes report a start for every stream | unset, empty, `false`, `TRUE`, `1`: no start added to Video Master or the manifest, no run id, the previously stored start kept, daily writes are one batched write, the lifecycle makes one update and still completes the stream. Control with `true`: starts appear |
+| Package test: first-party files copied by the packager's own step; both writer entry points run in a separate process that imports nothing from the checkout; YouTube and Holodex fakes report a start for every stream | unset, empty, `false`, `TRUE`, `1`: no start added to Video Master or the manifest, no run id, the previously stored start kept, daily writes are the batched put and the conditional put, the lifecycle makes one update and still completes the stream. Control with `true`: starts appear |
 | Same test file | nothing packaged calls the backfill's writer; only the lifecycle passes a start to the status update |
-| Candidates rebuilt on the saved live packages, switch unset, against **today's live packages** (history worker, reducer, collector, lifecycle) | same outside requests, write calls, read answers and stored data (apart from the two new, empty manifest columns); no start stored |
-| Same candidates, switch `true` | starts stored; nothing else differs from live. `history-worker-b0` stores none (checked 2026-12-04) |
+| Candidates rebuilt on the saved live packages (2026-12-04), switch unset, against **today's live packages** (history worker, reducer, collector, lifecycle) | same outside requests, read answers and stored data (apart from the two new, empty manifest columns); no start stored. Write calls are the same for the reducer, collector and lifecycle. The history worker sends the rows listed above as single conditional puts (test data: 154 single puts and 44 batch requests; live: 3 and 47) |
+| Same candidates, switch `true` | starts stored; no other stored data differs from live. `history-worker-b0` stores none (checked 2026-12-04) |
+| Built history-worker candidates, switch unset and `true`: a backfill stores a start between the worker's read and its put | the start is kept in Video Master and the manifest; the previous `history-worker-b0` build loses it with the switch unset |
 | Data holding starts, then each candidate with the switch unset | 58 of 58 starts kept. Backfill run ids, over two daily runs of both history-worker candidates: all kept where Video Master and the manifest carry them; where only Video Master does, both drop them (the value is then kept by a rollback; checked on the 2026-12-04 builds). Control: today's live history worker erases all 58, today's live collector erases them from the manifest |
 | Deliberately broken code (switch ignored in the worker or lifecycle, guarded write forced, default turned on) | each is caught by a test |
 
@@ -61,8 +67,8 @@ Nothing ran against real AWS.
 
 1. Rebuild the writer packages from the merged code on top of the then-live packages and record new hashes (the 2026-12-04 local builds are in
    [the release plan](f37-release-plan.md), Stage B). The `b0` packages are then needed only as fallbacks that keep stored starts. `history-worker-b0`
-   holds the F37 history worker but keeps the live YouTube client, so it records no new start even with the variable `true` (it then only makes more
-   conditional puts).
+   holds the F37 history worker but keeps the live YouTube client, so it records no new start even with the variable `true` (and writes as
+   with the variable unset).
 2. Deploy with the variable **absent**. Confirm after one cycle that no `actualStartAt` appears and the Stage B gates hold.
 3. Turn on one function at a time with `Set-StartWrites.ps1`, a local tool kept outside the repository (`F37_TOOLS` is its folder). It reads the function's environment,
    sets only this entry, writes it back with the revision id, never prints other values and refuses other functions. Rehearsed with a fake `aws` only.
@@ -77,6 +83,6 @@ Nothing ran against real AWS.
    once starts exist.
 
 Terraform does not declare this variable: a later `terraform apply` that updates a writer function's environment would remove it, which switches writing off.
-If it did so for the history worker alone, the lifecycle would stay on while the worker writes unguarded, which can lose a completion and its start. **Switch
-the lifecycle off before any Terraform apply that touches a writer function**, and check both switches afterwards.
+That costs no stored start (the history worker keeps protecting the other writers' values), but starts stop being recorded without any error: **check both
+switches after any Terraform apply that touches a writer function.**
 The identity that toggles needs `lambda:GetFunctionConfiguration` and `lambda:UpdateFunctionConfiguration` (not verified).

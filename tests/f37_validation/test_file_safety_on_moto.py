@@ -24,6 +24,8 @@ from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa:
 from tests.f37_validation.test_rollback_evidence_on_moto import INTENT, RUN, _args, _lines
 from tracking.tracking_manifest import patch_shard
 
+pytestmark = pytest.mark.usefixtures("no_waiting_time")  # these test what the rollback removes and checks, not its waiting time
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = {"settled": {"ls-001": "unavailable"}, "manifestPending": {}, "manifestPendingRuns": {}}
 REPORT = {"status": "COMPLETE", "startsWritten": 3}

@@ -36,7 +36,7 @@ Nothing here is authorized by this document. Do one step at a time; a failed pas
 | 8 | Real-data acceptance, uploads (R1 to R7) | owner | every row passes | delete the route |
 | 9 | Writer functions rebuilt from the merged head and deployed **with the switch off** | Production function approval, after step 4 | Stage B gates; no `actualStartAt` appears | that function's previous package |
 | 10 | Switch on: history worker, watch one daily pipeline; then lifecycle | Production function approval | gates; no throttles, no "kept changing" warnings | switch off: lifecycle first, then history worker |
-| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first; removes only values it can prove, from storage and from the published results; run outside the daily pipeline; finished only when `--verify` passes after the next daily pipeline) |
+| 11 | Backfill (optional): dry run, probe, pilot, batches | data write and YouTube quota approval | [backfill plan](f37-backfill-plan.md) | `rollback_video_actual_start.py` (`--reconcile` first; removes only values it can prove, from storage and from the published results; run outside the daily pipeline; no success until 30 minutes after the last removal; finished only when `--verify` also passes after the next daily pipeline) |
 | 12 | Real-data acceptance, livestreams (R1 to R9) | owner | every row passes | as step 10 or 11 |
 | 13 | Production website with `VITE_ON_THIS_DAY_ENABLED=true` | Production Hosting approval; parity re-check first | site checks pass | Hosting rollback, or rebuild without the variable |
 
@@ -262,31 +262,34 @@ listed files replaced; `video_ranking.py` (reducer), `youtube_client.py` and `dy
 | Order | Function | Candidate | Files replaced | Behaviour as deployed (switch absent) | Rollback target |
 |---|---|---|---|---|---|
 | B0-1 | collector | `collector-b0` | video_master, tracking_manifest, main, dynamodb_store | as today; stored starts survive discovery; a manual full rebuild re-reads starts and writes a shard only while it is unchanged | live package **only while no start exists** |
-| B0-2 | history-worker | `history-worker-b0` | video_master, tracking_manifest, history_worker, dynamodb_store | records no new start; stored starts survive the daily run; a row carrying a backfill run id takes the guarded put | live package **only while no start exists** |
+| B0-2 | history-worker | `history-worker-b0` | video_master, tracking_manifest, history_worker, dynamodb_store | records no new start; stored starts survive the daily run, also one another writer stores during it (conditional put for livestreams without a start or unfinished, unclassified videos and rows with a backfill run id) | live package **only while no start exists** |
 | B1 | ranking-reducer | `ranking-reducer-full` | video_master, tracking_manifest, ranking_reducer, video_ranking, video_ranking_result | ranking rows include a start when one exists | live package (safe: reads only) |
-| B2 | history-worker | `history-worker-full` | + history_worker_handler, youtube_client | as today until switched on | `history-worker-b0` |
+| B2 | history-worker | `history-worker-full` | + history_worker_handler, youtube_client | as `history-worker-b0` until switched on | `history-worker-b0` |
 | B3 | livestream-lifecycle | `livestream-lifecycle-full` | video_master, tracking_manifest, dynamodb_store, livestream_lifecycle | as today until switched on | live package (safe: targeted updates only) |
 
 Not deployed: api, notification-dispatcher, emergency-stop, schedules, backfill. No new YouTube or Holodex request. The only environment change is the switch.
 Once it is on, normal observations add `actualStartAt` to existing records gradually (most within the 15-day rotation).
 
-Preconditions: `dynamodb:PutItem` on `YobiVideoMaster` confirmed for `yobi-analytics-lambda-role` before switching on and before any backfill (both history
-worker candidates use it for a row carrying a backfill run id, whatever the switch says); each live hash re-read and equal to the table above (otherwise
+Preconditions: `dynamodb:PutItem` on `YobiVideoMaster` confirmed for `yobi-analytics-lambda-role` **before either history worker candidate is deployed**
+(both use it on every daily run, whatever the switch says; without it the shard fails and that day has no rankings). The conditional puts are one request per
+row against the table's 100 write units per second: duration and throttling have not been measured on real AWS. Each live hash re-read and equal to the table above (otherwise
 rebuild the candidate); a version published for each function before its update; the zips uploaded to the artifacts bucket under a new rollback prefix.
 
 Windows: history-worker and ranking-reducer outside 17:30-18:30 JST; collector between discovery windows; lifecycle any time, then watch two 5-minute cycles.
 One function per window.
 
-CodeSha256 of the local builds of 2026-12-04 from this source (the manifest write protocol included) on the saved 2026-11-26 live packages.
+CodeSha256 of the local builds of 2026-12-04 from this source (the manifest write protocol and the switch-independent guarded write included) on the saved
+2026-11-26 live packages.
 **Rebuild from the merged head before any upload** and compare. Every earlier build is outdated: never upload one (`9QHW...`, `tFBT...`, `/asu...`,
-`FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest; `om6s...`, `e02b...` keep a run id on a time the history writer also holds; `xRaF...`, `NdJC...`, `YgKS...`, `B4yt...`, `pYIn...` lack the manifest write protocol).
+`FyjC...`, `i2WX...` have no writer switch; `DYrs...`, `TF2i...`, `/WVL...`, `7p+6...`, `mXpB...`, `ocZI...` drop the run id from the manifest; `om6s...`, `e02b...` keep a run id on a time the history writer also holds; `xRaF...`, `NdJC...`, `YgKS...`, `B4yt...`, `pYIn...` lack the manifest write protocol; `3wBy...`, `7Szy...` let a history worker with the switch off replace
+a start stored during its run).
 
 | Candidate | CodeSha256 |
 |---|---|
 | collector-b0 | `nMmyUa09lQBTFa+hd0aOLqw/EC6u5X7/cW+eRgRECac=` |
-| history-worker-b0 | `3wBys6LFQOh3/t6wThBgkoKV61DK72PGzm07P7sot18=` |
+| history-worker-b0 | `wSvIgLqc/Wc98is7cgFUjDC86SPUUH/GCH5Ya7BIFuw=` |
 | ranking-reducer-full | `KFhKr/NAC35YV2RhkkbWmzTWFKNvDV/DMLq+yV0Uqek=` |
-| history-worker-full | `7SzyxPMrTDFg4WbNQDISPEnBDgYOYMK91ZILQnaXsqE=` |
+| history-worker-full | `Q5DUt2lxnk4jWWszztXtFXzeujqUMXH4cKtZ/dPvmsk=` |
 | livestream-lifecycle-full | `SKgJ/mZoRjIuo19JHS10r6ZnH8D3uC9ZoURRxAE4uLg=` |
 
 The Stage B builder script is kept outside the repository.
@@ -305,8 +308,8 @@ Gate after each step (stop and roll back that function on any failure):
 
 1. Before the first update, upload every live zip and its rollback target from the durable folder to a new rollback prefix in the artifacts bucket, and compare
    hashes. The zips are about 77 MB, above Lambda's direct-upload limit, so both deploy and rollback go through S3.
-2. **Before returning the history worker to an earlier package, switch the lifecycle off** (and finish or stop any backfill): an unguarded history
-   worker can overwrite a completion and start that a switched-on writer stores during its run.
+2. **Before returning the history worker to an earlier package, switch the lifecycle off** (and finish or stop any backfill): a history worker without
+   this protection can overwrite a completion and start that another writer stores during its run.
    Restore code only: `aws lambda update-function-code --function-name <name> --s3-bucket <bucket> --s3-key <prefix>/<rollback zip>`, then
    `aws lambda wait function-updated --function-name <name>`.
 3. Confirm `CodeSha256` equals the rollback target's hash (live table above, or `history-worker-b0` / `collector-b0` after B2). Nothing else changes in a

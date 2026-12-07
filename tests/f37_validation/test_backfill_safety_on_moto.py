@@ -19,6 +19,8 @@ from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, pub
 from tracking.tracking_manifest import S3TrackingManifestStore
 from tracking.video_master import Video
 
+pytestmark = pytest.mark.usefixtures("no_waiting_time")  # these test what the rollback removes and checks, not its waiting time
+
 START = "2024-03-14T16:30:00+00:00"
 IDS = [f"ls-{i:03d}" for i in range(24)]
 
