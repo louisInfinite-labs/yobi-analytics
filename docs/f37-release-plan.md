@@ -51,6 +51,17 @@ recorded start date yet" is shown and checked); 0 starts wrong; 79 injected conf
 `liveStreamingDetails.actualStartTime` itself has not been read for these videos.** The Data API's `actualStartTime` is expected to be the same instant, but that is NOT verified: comparing the two needs the key, which the session may not read
 (`/yobi-analytics/youtube-api-key`, SSM) without the owner's permission.
 
+### The one-time backfill on the isolated stack (2026-12-08)
+
+The stack also runs the REAL backfill (`scripts/backfill/backfill_video_actual_start.run_backfill`: real `get_video_statistics` parser over recorded `videos.list` answers, real conditional `set_video_actual_start`, real manifest patch, real ledger and
+checkpoint files) over whatever the daily runs have not dated (`--skip-backfill` turns it off). It is deliberately run badly: the first run is stopped after 3 requests, every 11th write is throttled, and three seeded livestreams are ones YouTube no
+longer returns. The operator's answer, re-running, is what the stack does until nothing is eligible. Measured with 2 daily runs (`--days 2`) on 1,035 authentic livestreams plus the 3 unavailable ones: 904 undated before the backfill, 134 already dated; 6
+runs, 904 videos asked about (and no video that already had a start, in batches of at most 50), 90 throttled writes all counted as `writeFailed` and retried, 3 settled as unavailable and left undated, **1,035 of 1,035 stored to the instant in Video Master and
+the manifest**, every start stored before the backfill unchanged, a final re-run asked YouTube nothing and wrote nothing, and a later different YouTube answer changed no start (backfilled ones included). Through the Reducer, the API and the browser
+acceptance on this data: **33 of 33 acceptance checks and 18 of 18 extra checks pass, including both "REQUIRED F37 BEHAVIOUR" checks (735 dated; 9 authentic listed on 1/7)**. This is the isolated stack, not the permanent Test site.
+The count of what the real backfill would plan in Production was recomputed on 2026-12-08 from the newest published ranking results (still the 2026-12-07 ones): 113,045 completed livestreams, all without a start, 0 unusable, 2,261 requests (22.6% of the daily quota).
+The Data API's `actualStartTime` itself has still not been read for these videos (no key available to this work); the stack answers the Data API's shape with the instants YouTube's public watch pages state.
+
 ### Capacity of the history worker's conditional puts (reconciled 2026-12-08)
 
 - `YobiVideoMaster` is on-demand (`PAY_PER_REQUEST`) with a maximum of **100 write request units per second** (200 read). The daily run writes about 14,943 rows (about 9,403
