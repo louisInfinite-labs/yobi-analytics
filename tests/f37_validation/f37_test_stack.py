@@ -210,6 +210,13 @@ def build(args, catalog: dict) -> dict:
                         KeySchema=[{"AttributeName": "clientId", "KeyType": "HASH"}, {"AttributeName": "configKey", "KeyType": "RANGE"}],
                         GlobalSecondaryIndexes=[{"IndexName": "configKey-index", "KeySchema": [{"AttributeName": "configKey", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}])
 
+    from stores.notification_events_store import NOTIFICATION_EVENTS_TABLE, list_events_for_date
+
+    assert NOTIFICATION_EVENTS_TABLE == _PREFIX + "notification-events", NOTIFICATION_EVENTS_TABLE
+    dynamo.create_table(TableName=NOTIFICATION_EVENTS_TABLE, BillingMode="PAY_PER_REQUEST", AttributeDefinitions=[{"AttributeName": "eventDate", "AttributeType": "S"}, {"AttributeName": "videoId", "AttributeType": "S"}],
+                        KeySchema=[{"AttributeName": "eventDate", "KeyType": "HASH"}, {"AttributeName": "videoId", "KeyType": "RANGE"}])
+    assert list_events_for_date("2026-12-08") == [], "the Test events table must exist and be empty: the API's provisional-discovery read (GET .../videos/recent) queries it on every request"
+
     import collection.history_worker as worker  # noqa: F401
     import history_worker_handler as flat_handler
     from analytics import ranking_reducer
