@@ -41,15 +41,14 @@ def _inputs(tmp_path: Path) -> tuple[Path, Path, int]:
     return ranking, authentic, len(entries)
 
 
-@pytest.fixture(scope="module")
-def stack_report(tmp_path_factory):
-    """Run the stack once (seed, Collector, 15 daily History Worker runs with injected conflicts, Lifecycle, preservation, Reducer, verification) and return its JSON report."""
+def _run_stack(tmp_path_factory, *extra: str) -> dict:
+    """Run the stack once (seed, Collector, daily History Worker runs with injected conflicts, Lifecycle, one-time backfill, preservation, Reducer, verification) and return its JSON report."""
     tmp_path = tmp_path_factory.mktemp("f37-stack")
     ranking, authentic, total = _inputs(tmp_path)
     before = LOCAL_VIDEO_MASTER.stat() if LOCAL_VIDEO_MASTER.exists() else None
     report_file = tmp_path / "report.json"
     completed = subprocess.run([sys.executable, "-I", "-X", "utf8", str(SCRIPT), "--ranking-dir", str(ranking), "--authentic-dir", str(authentic), "--creator", f"{CREATORS[0]}=all",
-                                "--creator", f"{CREATORS[1]}=all", "--lifecycle-creator", CREATORS[1], "--no-serve", "--report", str(report_file)],
+                                "--creator", f"{CREATORS[1]}=all", "--lifecycle-creator", CREATORS[1], "--no-serve", "--report", str(report_file), *extra],
                                capture_output=True, text=True, timeout=900, env={**CLEAN_ENV, "PYTHONUTF8": "1"}, cwd=str(SCRIPT.parents[2]))
     assert completed.returncode == 0, completed.stdout[-1500:] + completed.stderr[-2500:]
     after = LOCAL_VIDEO_MASTER.stat() if LOCAL_VIDEO_MASTER.exists() else None
@@ -57,6 +56,18 @@ def stack_report(tmp_path_factory):
     report = json.loads(report_file.read_text(encoding="utf-8"))
     report["_total"] = total
     return report
+
+
+@pytest.fixture(scope="module")
+def stack_report(tmp_path_factory):
+    """The default run: a full Cold rotation of daily runs, then the backfill (which has only the unavailable livestreams left to settle)."""
+    return _run_stack(tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
+def backfill_report(tmp_path_factory):
+    """Two daily runs only, so the one-time backfill has most of the catalog to recover."""
+    return _run_stack(tmp_path_factory, "--days", "2")
 
 
 def test_every_authentic_start_is_persisted_exactly_in_video_master_and_the_manifest(stack_report):
@@ -98,3 +109,22 @@ def test_every_authentic_start_is_listed_on_its_japan_date(stack_report):
     authentic = stack_report["authentic"]
     assert len(authentic) == stack_report["persistence"]["authenticLivestreams"]
     assert all(entry["japanDate"] and entry["japanTime"] and entry["creatorId"] in CREATORS for entry in authentic.values())
+
+
+def test_the_real_backfill_recovers_what_the_daily_runs_have_not_reached_and_is_resumable_and_idempotent(backfill_report):
+    """Authentic starts through the real parser, writer, manifest patch, ledger and checkpoint: a first run that stops early and throttled writes are completed by re-running; nothing is guessed."""
+    backfill = backfill_report["backfill"]
+    assert backfill["undatedBefore"] > backfill["unavailableLeftUndated"] + 10  # most of the catalog was still undated after two daily runs
+    assert len(backfill["runs"]) >= 2 and backfill["runs"][0]["status"] != "COMPLETE"  # the first run was cut short, a later one finished
+    assert backfill["throttledWrites"] >= 1 and sum(run["writeFailed"] for run in backfill["runs"]) == backfill["throttledWrites"]  # every throttled write is counted as failed, none is lost
+    assert backfill["idempotentRerun"] == {"startsWritten": 0, "youtubeRequests": 0}
+    assert backfill["datedAfter"] >= backfill["datedBefore"] + backfill["undatedBefore"] - backfill["unavailableLeftUndated"]
+    persistence = backfill_report["persistence"]
+    assert persistence["wrong"] == [] and persistence["notStored"] == []  # every authentic start is stored to the instant, in Video Master and the manifest
+    assert backfill_report["declaredWarnings"]["noDataForUnavailableLivestreams"] >= 1 and backfill_report["warningsAndErrors"] == []
+    assert backfill_report["preservation"]["changed"] == 0  # a later, different YouTube answer changes no start, backfilled ones included
+
+
+def test_the_unavailable_livestreams_are_settled_and_never_given_a_date(backfill_report):
+    """Livestreams YouTube no longer returns stay undated in Video Master and the report disclosed them."""
+    assert backfill_report["backfill"]["unavailableLeftUndated"] == 3

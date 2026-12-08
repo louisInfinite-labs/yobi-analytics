@@ -53,6 +53,7 @@ CHANNEL = "UC_isolated_test_channel"
 SERVED = ("GET /creators/{creatorId}/videos/on-this-day", "GET /creators/{creatorId}/videos/recent")
 OWNER_TOKEN = "isolated-test-stack"
 HISTORY_DAYS = 15  # one full Cold rotation: every observed video is due at least once
+UNAVAILABLE_PREFIX = "Gone_000_"  # the seeded livestreams YouTube no longer returns; the real code warns about exactly these, and about nothing else
 
 
 def _utc(text: str) -> datetime:
@@ -255,6 +256,10 @@ def build(args, catalog: dict) -> dict:
                                        "leftOutWithoutAuthenticStart": catalog["leftOut"][creator]}
     if lifecycle_candidate is not None:
         seeded.append(dataclasses.replace(_video(lifecycle_candidate, live=True), live_status="live"))
+    first_creator = next(iter(catalog["byCreator"]))
+    unavailable_ids = [f"{UNAVAILABLE_PREFIX}{i}x" for i in range(3)]  # completed livestreams YouTube no longer returns (private or deleted): they must stay undated, never be given a guessed date
+    seeded += [_video({"videoId": video_id, "creatorId": first_creator, "title": f"unavailable livestream {i}", "publishedAt": f"2023-05-0{i + 1}T10:00:00+00:00", "currentViewCount": 0,
+                       "topic": "chatting", "contentType": "live", "discoveredAt": None, "thumbnailUrl": None}, live=True) for i, video_id in enumerate(unavailable_ids)]
     dynamodb_store.upsert_videos(seeded)
     publish_manifest_from_master(s3)
     before = {v.video_id for v in dynamodb_store.load_videos()}
@@ -341,6 +346,53 @@ def build(args, catalog: dict) -> dict:
         report["lifecycle"] = {"videoId": lifecycle_candidate["videoId"], "confirmedCompleted": completion.get("confirmedCompleted"), "storedStart": stored.actual_start_at,
                                "authenticStart": _z(real["start"])}
 
+    # --- 3b. The REAL one-time backfill (scripts/backfill/backfill_video_actual_start.run_backfill) over what the daily runs have not dated yet -----------------------------------
+    # Real parser (get_video_statistics) over the recorded videos.list answers, real conditional Video Master writes, real manifest patch, real ledger and checkpoint files.  A write is
+    # throttled now and then, and the first run stops early (as an interrupted run would): the operator's answer is to run it again, so that is what this does until nothing is left.
+    if not args.skip_backfill:
+        import tempfile
+
+        from collection.youtube_client import get_video_statistics
+        from scripts.backfill.backfill_video_actual_start import Checkpoint, Ledger, rows_from_master_items, run_backfill
+
+        workdir = Path(tempfile.mkdtemp(prefix="f37-backfill-"))
+        ledger, manifest_store = Ledger(workdir / "ledger.jsonl"), S3TrackingManifestStore(base.BUCKET, s3_client=s3)
+        dated_before = {v.video_id: v.actual_start_at for v in dynamodb_store.load_videos() if v.actual_start_at}
+        undated_before = {v.video_id for v in dynamodb_store.load_videos() if v.content_type == "live" and v.live_status == "completed" and not v.actual_start_at}
+        real_write, throttled, writes = dynamodb_store.set_video_actual_start, [], []
+
+        def flaky_write(video_id: str, start: str, run_id: str) -> bool:
+            """The real conditional write, throttled on every 11th attempt."""
+            writes.append(video_id)
+            if len(writes) % 11 == 0:
+                throttled.append(video_id)
+                raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "injected throttling"}}, "UpdateItem")
+            return real_write(video_id, start, run_id)
+
+        requests_before, runs = len(youtube.requests), []
+        for attempt in range(1, 9):
+            summary = run_backfill(rows_from_master_items(dynamodb_store.scan_video_actual_start_items()), execute=True, max_batches=3 if attempt == 1 else None,
+                                   checkpoint=Checkpoint.load(workdir / "checkpoint.json"), manifest_store=manifest_store, youtube_factory=lambda: youtube,
+                                   get_statistics=get_video_statistics, write_start=flaky_write, ledger=ledger)
+            runs.append({k: summary.get(k) for k in ("status", "eligible", "youtubeRequests", "videosReturned", "startsWritten", "masterRejected", "writeFailed", "apiFailed", "settledUnavailable",
+                                                      "settledNoStart", "manifestShardsPatched", "abortedReason")})
+            if summary["eligible"] == 0 or summary.get("status") == "COMPLETE" and summary["startsWritten"] == 0:
+                break
+        asked = {i for batch in youtube.requests[requests_before:] for i in batch}
+        assert asked <= undated_before, "the backfill asked YouTube about a video that already had a start (or was not a completed livestream)"
+        assert all(len(batch) <= 50 for batch in youtube.requests[requests_before:]), "a videos.list request carried more than 50 ids"
+        after_backfill = {v.video_id: v for v in dynamodb_store.load_videos()}
+        assert all(after_backfill[i].actual_start_at == start for i, start in dated_before.items()), "the backfill changed a start that was already stored"
+        assert all(after_backfill[i].actual_start_at is None for i in unavailable_ids), "an unavailable livestream was given a date"
+        # a final run on an already recovered catalog: nothing to plan, nothing asked, nothing written
+        calls = len(youtube.requests)
+        final = run_backfill(rows_from_master_items(dynamodb_store.scan_video_actual_start_items()), execute=True, checkpoint=Checkpoint.load(workdir / "checkpoint.json"), manifest_store=manifest_store,
+                             youtube_factory=lambda: youtube, get_statistics=get_video_statistics, write_start=flaky_write, ledger=ledger)
+        assert final["startsWritten"] == 0 and len(youtube.requests) == calls, final
+        report["backfill"] = {"undatedBefore": len(undated_before), "datedBefore": len(dated_before), "runs": runs, "throttledWrites": len(throttled), "videosAskedAbout": len(asked),
+                              "datedAfter": sum(1 for v in after_backfill.values() if v.actual_start_at), "unavailableLeftUndated": len(unavailable_ids),
+                              "idempotentRerun": {"startsWritten": final["startsWritten"], "youtubeRequests": 0}, "ledgerLines": len((workdir / "ledger.jsonl").read_text(encoding="utf-8").splitlines())}
+
     # --- 4. Preservation: YouTube later reports a DIFFERENT start for every livestream; no stored start may change -----------------------------------------------------------------
     stored_before = {v.video_id: v.actual_start_at for v in dynamodb_store.load_videos() if v.actual_start_at}
     youtube.shift, youtube.shift_ids = timedelta(minutes=37), set(stored_before)
@@ -372,7 +424,7 @@ def build(args, catalog: dict) -> dict:
     report["persistence"] = {"authenticLivestreams": len(catalog["authentic"]), "storedExactlyInVideoMasterAndManifest": exact, "wrong": wrong, "notStored": missing, "dailyRuns": args.days,
                              "uploadsWithAStart": uploads_with_start, "videoMasterRows": len(videos)}
     assert not wrong and not uploads_with_start, report["persistence"]
-    assert args.days < HISTORY_DAYS or not missing, f"a full rotation of daily runs left livestreams undated: {report['persistence']}"
+    assert (args.skip_backfill and args.days < HISTORY_DAYS) or not missing, f"livestreams are still undated after the daily runs and the backfill: {report['persistence']}"
     report["writeOperations"] = {k: v for k, v in recorder["total"].items() if k.startswith(("dynamodb:", "s3:Put"))}
     report["today"] = today.isoformat()
     report["authentic"] = {video_id: {"start": _z(v["start"]), "japanDate": v["start"].astimezone(TOKYO).date().isoformat(),
@@ -436,7 +488,8 @@ def main() -> int:
     parser.add_argument("--creator", action="append", required=True, metavar="ID=N|all")
     parser.add_argument("--lifecycle-creator", default="aizawa_ema")
     parser.add_argument("--fault-every", type=int, default=9)
-    parser.add_argument("--days", type=int, default=HISTORY_DAYS, help="daily History Worker runs; fewer than a full rotation leaves some livestreams undated, as in Production")
+    parser.add_argument("--days", type=int, default=HISTORY_DAYS, help="daily History Worker runs; the one-time backfill dates what they have not reached (with --skip-backfill, fewer than a full rotation leaves some undated, as in Production)")
+    parser.add_argument("--skip-backfill", action="store_true", help="skip the one-time backfill phase: livestreams the daily runs have not reached stay undated")
     parser.add_argument("--port", type=int, default=8796)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--no-serve", action="store_true")
@@ -447,8 +500,12 @@ def main() -> int:
     with mock_aws():
         with contextlib.redirect_stdout(tee):
             report = build(args, catalog)
-        assert not tee.problems, f"the real code logged warnings or errors during the run: {tee.problems[:5]}"  # no undeclared warning is accepted
-        report["warningsAndErrors"] = tee.problems
+        no_data = "Warning: no data returned for video ID(s): "
+        declared = [line for line in tee.problems if line.startswith(no_data) and all(i.strip().startswith(UNAVAILABLE_PREFIX) for i in line[len(no_data):].split(","))]  # the one expected warning, for the unavailable livestreams only
+        undeclared = [line for line in tee.problems if line not in declared]
+        assert not undeclared, f"the real code logged warnings or errors during the run: {undeclared[:5]}"  # no undeclared warning is accepted
+        report["warningsAndErrors"] = undeclared
+        report["declaredWarnings"] = {"noDataForUnavailableLivestreams": len(declared)}
         if args.report:
             args.report.write_text(json.dumps({k: v for k, v in report.items() if not k.startswith("_")}, indent=1, ensure_ascii=False), encoding="utf-8")
         print("STACK-VERIFIED " + json.dumps({"persistence": report["persistence"]["storedExactlyInVideoMasterAndManifest"], "of": report["persistence"]["authenticLivestreams"],
