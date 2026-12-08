@@ -17,20 +17,58 @@ Durable copies of the live packages, candidates and evidence are kept outside th
 | IAM role policies | statements **inspected by the owner on 2026-12-02**; effective permissions **not verified** (every read of IAM from the CLI user is denied); the shared role is **not read-only** |
 | Stage B packages | rebuilt from the merged source, hashes below; **not uploaded** |
 
-Outcomes of the 2026-12-07 local testing of the five Stage B packages (simulated AWS and synthetic data; they do not verify IAM, throttling or real data):
+Outcomes of the 2026-12-07/08 testing of the five Stage B packages. **Simulated AWS, synthetic data and read-only reads of the real API, CloudWatch and S3: they do not verify IAM,
+real throttling or real writes.** Evidence and scripts are kept outside the repository.
 
-- Manifest write protocol, writer consistency and Collector discovery probes, switch unset and `true`: 0 failures. A history worker whose `PutItem` is denied
-  keeps the stored date in both copies, fails the shard and fails again on a same-day retry (as designed).
-- Two comparisons against the live history worker failed in the earlier verification script ("write calls identical"). Cause: the history worker sends rows
-  that can still change live state as one conditional `PutItem` each (a batch cannot carry the condition), so the request counts differ **by design**; stored
-  data, external requests and read responses are identical. The check was replaced by measurable requirements, which run in CI:
-  `tests/f37_validation/test_history_worker_write_volume_on_moto.py` (one conditional put per livestream without a start and one batch request per 25 other rows; identical
-  write units and stored data; a completed livestream with its start goes back to the batch; a conflict costs one consistent re-read and one more put, bounded at three
-  attempts; a failing write stops the shard but reports what it wrote).
-- Realistic daily workload (read from the real history and tracking data, read only): about 14,943 rows a day, of which about 9,403 take the conditional put. The write
-  units are the same as a batch, but the requests are about 9,400 single requests instead of about 600 batches. **Throttling of this load on the real table is not
-  measured**: the table's maximum is 100 write units per second against about 15,000 per minute observed with no throttles, and that observation has not been
-  reconciled with the table's capacity mode. Treat it as an open risk for B0-2 and watch DynamoDB throttles in the gate.
+| Area | Result |
+|---|---|
+| F37 backend test list of the CI (966 tests) | passed (2 skipped on Windows: no `time.tzset`, no symbolic links; they run in CI) |
+| Stage B packages together (collector-b0, history-worker-b0/-full, ranking-reducer-full, livestream-lifecycle-full), switch unset and `true`, preservation of stored starts over later runs | 54 checks passed, 0 failed (`verify_packages_v2`); manifest write protocol, writer consistency and Collector discovery probes 0 failures; a denied `PutItem` keeps the stored date in both copies and fails the shard |
+| History worker write counts against the live package | **differ by design** (one conditional `PutItem` per livestream row that another writer could still change; a batch cannot carry the condition). The old "write calls identical" check was replaced by measurable requirements, run in CI by `test_history_worker_write_volume_on_moto.py`: one put per such row and 25-row batches for the rest, identical write units and stored data, bounded retries on a conflict, a failing write stops the shard but reports what it wrote |
+| Real livestream start times through the real parser, writers, manifest, reducer and HTTP handler | passed: 60 real completed streams (start and end as YouTube's public watch pages state them, read 2026-12-08) are stored to the second in UTC and listed on their Japan date, never on the archive's publish date and never in the current year (`test_authentic_youtube_starts_on_moto.py`, with a negative control). The Data API itself was not called |
+| Browser: On this day in English, Traditional Chinese and Japanese, desktop, tablet, phone, keyboard, empty and error states | 66 + 66 browser tests passed (synthetic data; the second set runs against the real handler on fake AWS) |
+| Test site (real shared API, read only), build of `develop` `97a99ab` (file for file the build live since 2026-12-03) | 29 passed, 2 failed: the two livestream-dating checks, which cannot pass while 113,045 completed livestreams have no stored start; synthetic mode 14 of 14 |
+| Real API R1, R3, R5, R6 (3 creators, 9 date queries), R2 | passed: every query without problems, 404 `HISTORICAL_DATA_UNAVAILABLE` for the creator without history; 20 of 20 sampled dates equal the YouTube page's Japan date |
+| Functions live | the six Stage B/API hashes equal the table below; `api-public-read` is the 2026-12-03 read route |
+
+### Capacity of the history worker's conditional puts (reconciled 2026-12-08)
+
+- `YobiVideoMaster` is on-demand (`PAY_PER_REQUEST`) with a maximum of **100 write request units per second** (200 read). The daily run writes about 14,943 rows (about 9,403
+  livestream rows take the conditional put, 5,540 uploads the batch), about 1 write unit each: the total is the same as the old batch (15,103 units on 2026-12-07).
+- CloudWatch (1-minute data exists for the last 15 days): on each of those days the daily run consumed **14,111 to 15,094 write units in a single minute** (about 235 to 252 a second,
+  2.4 times the configured maximum) with **0 throttled requests** (`WriteThrottleEvents` 0 over 30 days, `ThrottledRequests` 0 for `BatchWriteItem`, `PutItem` and `UpdateItem` over 7 days).
+  The setting is therefore not enforced as a strict per-second limit at today's load; the mechanism and the per-second peak are not observable here. Nothing in this proves how the
+  single-request pattern behaves on the real table: **real throttling of the switched-on history worker is still unmeasured.**
+- Simulation of the code's behaviour (16 shards, the day's 14,943 rows, whole-request `ThrottlingException` injected under a strict token bucket, botocore's default 10 attempts):
+
+| Sustained cap | Today's batch path | Conditional-put path |
+|---|---|---|
+| 100 units/s | 9 of 16 shards fail | 12 of 16 shards fail |
+| 250 units/s | 2 of 16 shards fail | 0 fail |
+| 500 and 1000 units/s | 0 fail | 0 fail |
+
+  A strictly enforced 100 units/s would break today's live package too, so the new path is no more throttle-sensitive than the one running now in these runs. A failed shard raises
+  `VideoMasterError`: the execution fails and that day's rankings are not built (the next day's run repeats it). The gate for B0-2 is therefore: 0 throttles and no failed execution on the first pipeline.
+
+### R8: how many starts exist, and how fast daily observation can add them (read only, 2026-12-08)
+
+- The public route's coverage fields, summed over all 116 creators that have history (3 have none): **113,045 completed livestreams have no stored start** (of 137,295 catalog rows). The
+  earlier 735 and 1,492 are the figures of two single creators.
+- The daily run freshly observes about 9,300 completed livestreams (the rest of its 137,000 rows are carried forward and fetch nothing). From 30 days of history files, the share of today's
+  113,045 observed at least once: 8.3% after 1 day, 48.0% after 7, **93.4% after 14, 99.8% after 21**; 147 (0.13%) were not freshly observed in 30 days; the usual gap between two observations
+  of one video is 15 days. An observation only records a start if YouTube returns `actualStartTime`: 60 of 60 sampled real archives state a start and none is read as a Premiere, but the
+  Data API's own answer was not read (no key was used). **Daily observation therefore covers about 99.8% after three weeks, not every record**; the rest needs the backfill.
+- Backfill size if it were run for all of them: 113,045 videos at 50 per `videos.list` call is 2,261 quota units. Recording from the daily run costs no extra quota (the same request).
+
+### What cannot be tested before the writers are deployed
+
+| Gate | Needs | Why it cannot be done earlier |
+|---|---|---|
+| `dynamodb:PutItem` (and `GetItem`, `UpdateItem`, `BatchWriteItem`) on `YobiVideoMaster`, `s3:PutObject` on the history bucket for `yobi-analytics-lambda-role` | an account administrator (the CLI user cannot read role policies: `GetRole` works, `ListRolePolicies`, `ListAttachedRolePolicies` and `SimulatePrincipalPolicy` are denied) | effective permissions are visible only through IAM or a real write by that role |
+| Throttling of about 9,400 conditional puts a day on the real table | the first B0-2 pipeline (gate: 0 throttles, execution succeeded) | CloudWatch shows today's batches only; the setting is not enforced as a strict limit, the mechanism is unknown |
+| R8: real livestreams dated on the real site | writers switched on and at least one daily pipeline (about 9,300 completed livestreams a day; 14 days for 93%, 21 for 99.8%), then the backfill for the rest | no start is stored today |
+| R9 on a physical iPhone with Safari | the owner's device | all automated English, Chinese and Japanese checks pass; touch and Safari behaviour need the device |
+| Production website with `VITE_ON_THIS_DAY_ENABLED=true` | Production Hosting approval, after R8 and R9 | by design |
 
 ## Safe sequence from here
 
@@ -283,7 +321,7 @@ listed files replaced; `video_ranking.py` (reducer), `youtube_client.py` and `dy
 | B3 | livestream-lifecycle | `livestream-lifecycle-full` | video_master, tracking_manifest, dynamodb_store, livestream_lifecycle | as today until switched on | live package (safe: targeted updates only) |
 
 Not deployed: api, notification-dispatcher, emergency-stop, schedules, backfill. No new YouTube or Holodex request. The only environment change is the switch.
-Once it is on, normal observations add `actualStartAt` to existing records gradually (most within the 15-day rotation).
+Once it is on, normal observations add `actualStartAt` to existing records gradually: about 93% within 14 days and 99.8% within 21 days of today's completed livestreams are re-observed (see R8 above); the remainder needs the backfill.
 
 Preconditions: `dynamodb:PutItem` on `YobiVideoMaster` confirmed for `yobi-analytics-lambda-role` **before either history worker candidate is deployed**
 (both use it on every daily run, whatever the switch says; without it the shard fails and that day has no rankings). The conditional puts are one request per
