@@ -28,8 +28,26 @@ real throttling or real writes.** Evidence and scripts are kept outside the repo
 | Real livestream start times through the real parser, writers, manifest, reducer and HTTP handler | passed: 60 real completed streams (start and end as YouTube's public watch pages state them, read 2026-12-08) are stored to the second in UTC and listed on their Japan date, never on the archive's publish date and never in the current year (`test_authentic_youtube_starts_on_moto.py`, with a negative control). The Data API itself was not called |
 | Browser: On this day in English, Traditional Chinese and Japanese, desktop, tablet, phone, keyboard, empty and error states | 66 + 66 browser tests passed (synthetic data; the second set runs against the real handler on fake AWS) |
 | Test site (real shared API, read only), build of `develop` `97a99ab` (file for file the build live since 2026-12-03) | 29 passed, 2 failed: the two livestream-dating checks, which cannot pass while 113,045 completed livestreams have no stored start; synthetic mode 14 of 14 |
+| Test site, whole F37 chain on an isolated Test backend (2026-12-08), build of `develop` `1f1750e` | 33 of 33 acceptance checks and 18 of 18 extra checks (English, Traditional Chinese, Japanese x desktop, tablet, phone) passed, locally and against the deployed Test channel; the two livestream-dating checks pass because the persisted Test data carries authentic starts (below); the permanent Test site stays on the shared API and still shows its 29 of 31 |
 | Real API R1, R3, R5, R6 (3 creators, 9 date queries), R2 | passed: every query without problems, 404 `HISTORICAL_DATA_UNAVAILABLE` for the creator without history; 20 of 20 sampled dates equal the YouTube page's Japan date |
 | Functions live | the six Stage B/API hashes equal the table below; `api-public-read` is the 2026-12-03 read route |
+
+### Isolated Test backend (2026-12-08)
+
+`tests/f37_validation/f37_test_stack.py` runs the REAL Collector discovery, History Worker Lambda handler, Ranking Reducer, Livestream Lifecycle and API handler on fake AWS (moto, in the
+process; table names pinned to `yobi-f37test-*`, fake credentials, offline guard, loopback bind), seeded with a copy of the public catalog (the per-creator ranking results: uploads, Shorts and completed
+livestreams WITHOUT a start, as Production is today) and answered, at the YouTube HTTP seam only, with authentic instants. It then serves the two F37 routes on loopback for a Test build
+(`--isolated-api`: those two routes go to the loopback backend, every other public read still goes to the shared API, read only; nothing is ever written to a Production resource).
+What a run does, and asserts before it reports: the Collector stores newly discovered livestreams through the conditional insert; a number of daily History Worker runs (default 15 = one full Cold rotation;
+`--days 9` leaves about a third undated, as in Production mid-rollout) with a conflict injected into every 9th conditional put; a retried day asks YouTube nothing and changes nothing; the Lifecycle stores the
+start of a stream that ends; a later, different answer from YouTube changes no stored start; the Reducer builds the results the API reads; every authentic start is stored to the instant in Video Master AND in the
+manifest, no upload carries a start, and the real code logged no warning or error. `test_f37_test_stack_on_moto.py` runs it in CI on the 60 authentic samples already committed.
+
+Result of the run behind the Test acceptance: 1,035 real completed livestreams (all 735 of one creator, the newest 300 of another), 699 dated after nine daily runs and 336 still undated (the note "N livestreams have no
+recorded start date yet" is shown and checked); 0 starts wrong; 79 injected conflicts retried; 0 starts changed by a later different answer; 0 attempts to leave the machine.
+**The start instants are the ones YouTube's public watch pages state (`liveBroadcastDetails.startTimestamp`, read 2026-12-08, one paced GET per video), not a `videos.list` call: no Data API key was used, so
+`liveStreamingDetails.actualStartTime` itself has not been read for these videos.** The Data API's `actualStartTime` is expected to be the same instant, but that is NOT verified: comparing the two needs the key, which the session may not read
+(`/yobi-analytics/youtube-api-key`, SSM) without the owner's permission.
 
 ### Capacity of the history worker's conditional puts (reconciled 2026-12-08)
 
