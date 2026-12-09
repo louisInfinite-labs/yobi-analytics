@@ -250,3 +250,28 @@ def test_a_manifest_written_without_any_start_yields_a_catalog_without_the_key(w
     store = S3VideoRankingStore(BUCKET, s3_client=wired_bucket)
     for creator_id in ("creator_a", "creator_b"):
         assert all("actualStartAt" not in row for row in store.read_result(REPORT_DATE, creator_id)["videos"])
+
+
+def test_a_completed_livestream_without_a_start_keeps_its_other_metadata_and_reaches_the_api_as_undated(wired_bucket, monkeypatch):
+    """F37 nullable start through the reducer and the API: no key, no crash, no borrowed date; the known neighbour is dated in Tokyo."""
+    from api import read_api
+    from tracking.creator_master import Creator
+
+    videos = [
+        _video("v1", "creator_a", "valorant", title="K", content_type="live", live_status="completed", actual_start_at="2025-09-14T15:30:00+00:00"),
+        _video("v2", "creator_a", "valorant", title="N", content_type="live", live_status="completed"),
+    ]
+    publish_tracking_manifest(videos, S3TrackingManifestStore(BUCKET, s3_client=wired_bucket))
+
+    ranking_reducer._build_and_persist_video_rankings(report_date=REPORT_DATE, generated_at="2026-09-29T18:05:00+09:00")
+
+    rows = {row["videoId"]: row for row in S3VideoRankingStore(BUCKET, s3_client=wired_bucket).read_result(REPORT_DATE, "creator_a")["videos"]}
+    assert rows["v2"]["title"] == "N" and rows["v2"]["contentType"] == "live" and "actualStartAt" not in rows["v2"]
+
+    creator = Creator(creator_id="creator_a", display_name="a", organization="vspo", youtube_channel_id="UC_a", active=True, branch="vspo_jp",
+                      group_key=["1"], channel_type="member", lifecycle_stage="active", display_order=0)
+    monkeypatch.setattr(read_api, "load_creators", lambda: [creator])
+    monkeypatch.setattr(read_api, "_leaderboard_report_dates", lambda raw: [REPORT_DATE])
+    monkeypatch.setattr(read_api.S3VideoRankingStore, "from_environment_or_default", classmethod(lambda cls, **kw: S3VideoRankingStore(BUCKET, s3_client=wired_bucket)))
+    answer = read_api.get_creator_videos_on_this_day({"creatorId": "creator_a", "month": "9", "day": "15"}, now=__import__("datetime").datetime(2026, 10, 28, tzinfo=__import__("datetime").timezone.utc))
+    assert [[v["videoId"] for v in year["videos"]] for year in answer["years"]] == [["v1"]] and answer["coverage"]["undatedLivestreams"] == 1
