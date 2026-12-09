@@ -12,7 +12,8 @@ What it does per run (--execute only), bounded by --max-batches:
 0. Manifest reconciliation: a completed livestream whose Video Master item has a start that the tracking manifest lacks (an
    earlier run stopped before recording or mirroring it) is mirrored first. Video Master is the source of truth.
 1. YouTube videos.list through collection.youtube_client.get_video_statistics (the production parser): 50 ids per request,
-   1 quota unit per request, shard by shard.
+   1 quota unit per request, shard by shard. A completed livestream whose channel hides its view count is read once more without the count
+   (get_backfill_statistics; one extra unit, only for a batch that has one).
 2. For each video YouTube returns as a completed livestream WITH a plausible actualStartTime: ONE conditional UpdateItem on Video
    Master (stores.dynamodb_store.set_video_actual_start): it only sets actualStartAt (and this run's id, actualStartBackfillRun), only
    on a livestream that has no start. A stored start is never overwritten and an unchanged value is never written. A failed write is
@@ -76,7 +77,10 @@ from collection.youtube_client import (  # noqa: E402
     SKIP_REASON_API_ERROR_PREFIX,
     SKIP_REASON_NO_DATA,
     QuotaExhaustedError,
+    YouTubeAPIError,
+    get_archive_probe,
     get_video_statistics,
+    is_completed_premiere,
 )
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video  # noqa: E402
 from tracking.tracking_manifest import ManifestEntry, patch_shard  # noqa: E402
@@ -667,6 +671,43 @@ def plan_backfill(rows: list[CatalogRow], *, settled: dict[str, str] | None = No
     }
 
 
+# The production parser's skip reason for an item whose channel hides its view count (statistics without viewCount). The daily collection needs the
+# count; the backfill does not, so get_backfill_statistics reads such a video's broadcast times instead of leaving it undated.
+HIDDEN_VIEW_COUNT_REASON = "Malformed video item, missing field: 'viewCount'"
+
+
+def get_backfill_statistics(youtube: Any, video_ids: list[str]) -> tuple[list[dict], dict[str, str]]:
+    """get_video_statistics, plus the completed livestreams it skips only because YouTube hides their view count (one more request, only then).
+
+    Such a video is read again with get_archive_probe (which does not need the count) and returned as a completed livestream only when YouTube
+    reports both its start and its end and is_completed_premiere (the production rule) does not make it a Premiere; anything else keeps its skip
+    reason. The start is YouTube's own actualStartTime, never publishedAt. A failure of the extra request keeps the original skips (quota exhaustion
+    is raised like the first request's).
+    """
+    videos, skipped = get_video_statistics(youtube, video_ids)
+    hidden = [video_id for video_id, reason in skipped.items() if reason == HIDDEN_VIEW_COUNT_REASON]
+    if not hidden:
+        return videos, skipped
+    try:
+        probes = get_archive_probe(youtube, hidden)
+    except QuotaExhaustedError:
+        raise  # the run stops as for any exhausted quota; this batch's videos stay eligible
+    except YouTubeAPIError as exc:
+        print(f"Warning: could not re-read {len(hidden)} video(s) with a hidden view count: {exc}")
+        return videos, skipped
+    for video_id in hidden:
+        probe = probes.get(video_id)
+        if not probe or not probe.get("publishedAt") or not probe.get("actualStartTime") or not probe.get("actualEndTime"):
+            continue
+        times = {key: probe[key] for key in ("actualStartTime", "actualEndTime", "scheduledStartTime") if probe.get(key)}
+        if is_completed_premiere(probe["publishedAt"], times):
+            continue
+        videos.append({"videoId": video_id, "title": probe.get("title"), "publishedAt": probe["publishedAt"], "viewCount": None,
+                       "contentType": "live", "liveStatus": "completed", "actualStartTime": probe["actualStartTime"]})
+        del skipped[video_id]
+    return videos, skipped
+
+
 def _skip_bucket(reason: str) -> str:
     """Map a get_video_statistics skip reason to unavailable / apiFailed / unparseable."""
     if reason == SKIP_REASON_NO_DATA:
@@ -781,7 +822,7 @@ def run_backfill(
     retry_unavailable: bool = False,
     manifest_store: Any = None,
     youtube_factory: Callable[[], Any] | None = None,
-    get_statistics: Callable[[Any, list[str]], tuple[list[dict], dict[str, str]]] = get_video_statistics,
+    get_statistics: Callable[[Any, list[str]], tuple[list[dict], dict[str, str]]] = get_backfill_statistics,
     write_start: Callable[[str, str, str], bool] | None = None,
     patch: Callable[..., Any] = patch_shard,
     creator_ids: set[str] | None = None,

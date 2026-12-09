@@ -14,6 +14,7 @@ On this day dates a livestream only by its real start (`actualStartAt`). The bac
 | Date shown | Converted to the requested zone (Asia/Tokyo) only when read |
 | Substitutes | Never `publishedAt` or the scheduled start |
 | Deleted or private video, no start, no longer a completed livestream, impossible start | Recorded in the checkpoint with its reason; stays undated and is counted in the view's note. `--retry-unavailable` asks again |
+| Channel hides the view count | The production parser skips such an item (the daily collection needs the count); the backfill reads it once more without the count (`get_backfill_statistics`, one extra request for that batch) and dates it by `actualStartTime` when YouTube reports it started and ended and it is not a Premiere. Measured 2026-12-09: 47 of 113,187, all recovered |
 | Premiere, upload, Short | Not eligible: dated by `publishedAt` |
 | Duplicate rows | Planned, requested and written once |
 | Existing start | Never overwritten: the update is conditional on there being none (the only exception: the same run's same write arriving twice) |

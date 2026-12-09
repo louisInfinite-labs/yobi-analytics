@@ -186,6 +186,7 @@ jobs:
           tests/api/test_actual_start_api_exposure.py
           tests/collection/test_history_worker_actual_start.py
           tests/scripts/backfill/test_backfill_video_actual_start.py
+          tests/scripts/backfill/test_backfill_hidden_view_count.py
           tests/stores/test_dynamodb_live_status_actual_start.py
           tests/stores/test_dynamodb_video_actual_start.py
           tests/tracking/test_actual_start_persistence.py
