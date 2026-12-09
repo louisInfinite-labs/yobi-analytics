@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import threading
+import zlib
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -75,6 +76,14 @@ class RecordedYoutube:
         self.requests: list[list[str]] = []
         self.shift: timedelta | None = None  # when set, YouTube "reports a different start" ...
         self.shift_ids: set[str] = set()  # ... for these videos only: the ones that already carry a stored start (the preservation phase)
+        self.degrade_ids: set[str] = set()  # of these (the dated livestreams), whichever are asked about: a third answered WITHOUT liveStreamingDetails (incomplete metadata,
+        # the video then reads as an upload), a third omitted (private or deleted since), a third answered normally
+
+    def degradation(self, video_id: str) -> str | None:
+        """How the degraded answer treats this video: "incomplete", "omitted", or None (a stable split by id, so every run is the same)."""
+        if video_id not in self.degrade_ids:
+            return None
+        return ("incomplete", "omitted", None)[zlib.crc32(video_id.encode()) % 3]
 
     def videos(self):
         """The resource itself."""
@@ -87,13 +96,14 @@ class RecordedYoutube:
         items = []
         for video_id in ids:
             row = self.rows.get(video_id)
-            if row is None:
+            kind = self.degradation(video_id)
+            if row is None or kind == "omitted":
                 continue
             real = self.authentic.get(video_id)
             published = real["publish"] if real and real.get("publish") else _utc(row["publishedAt"])  # videos.list reports the video's own publish time, as the watch page does
             item = {"id": video_id, "snippet": {"title": row["title"], "publishedAt": _z(published), "thumbnails": {}},
                     "statistics": {"viewCount": str(int(row.get("currentViewCount") or 0))}, "contentDetails": {"duration": "PT2H"}}
-            if real:
+            if real and kind != "incomplete":
                 start = real["start"] + (self.shift if self.shift and video_id in self.shift_ids else timedelta(0))
                 item["liveStreamingDetails"] = {"actualStartTime": _z(start), "actualEndTime": _z(real["end"]), "scheduledStartTime": _z(real["start"])}
             items.append(item)
@@ -404,6 +414,31 @@ def build(args, catalog: dict) -> dict:
     assert not changed, f"a later observation changed a stored start: {changed[:5]}"
     report["preservation"] = {"datedBefore": len(stored_before), "datedAfter": len(stored_after), "changed": 0, "newlyDatedThatRun": len(set(stored_after) - set(stored_before))}
 
+    # --- 4b. Incomplete metadata: YouTube answers WITHOUT liveStreamingDetails for some dated livestreams and omits others (private/deleted); nothing stored may change ------------------
+    # (PR #185: before the fix the first group was rewritten as an upload, so On this day dated it by publishedAt instead of its stored start.)
+    dated = set(stored_before)
+    format_before = {v.video_id: (v.content_type, v.live_status) for v in dynamodb_store.load_videos()}
+    undated_before = {v.video_id for v in dynamodb_store.load_videos() if v.content_type == "live" and not v.actual_start_at}
+    youtube.degrade_ids = dated | set(unavailable_ids)
+    requested_before = len(youtube.requests)
+    degraded_day = (today + timedelta(days=1)).isoformat()
+    for shard in range(16):
+        flat_handler.lambda_handler({"shard": shard, "reportDate": degraded_day, "ownerToken": OWNER_TOKEN}, None)
+    asked = {i for r in youtube.requests[requested_before:] for i in r}
+    incomplete_ids = {i for i in asked & dated if youtube.degradation(i) == "incomplete"}
+    omitted_ids = {i for i in asked & dated if youtube.degradation(i) == "omitted"}
+    youtube.degrade_ids = set()
+    assert incomplete_ids and omitted_ids, f"the degraded observation reached no incomplete ({len(incomplete_ids)}) or omitted ({len(omitted_ids)}) livestream: it would prove nothing"
+    after_rows = {v.video_id: v for v in dynamodb_store.load_videos()}
+    stored_now = {i: v.actual_start_at for i, v in after_rows.items() if v.actual_start_at}
+    assert stored_now == stored_after, f"incomplete or missing metadata changed a stored start: {[i for i in stored_after if stored_now.get(i) != stored_after[i]][:5]}"
+    turned = [i for i in (incomplete_ids | omitted_ids) if (after_rows[i].content_type, after_rows[i].live_status) != format_before[i]]
+    assert not turned, f"incomplete metadata changed a livestream's format: {turned[:5]}"
+    assert undated_before == {i for i, v in after_rows.items() if v.content_type == "live" and not v.actual_start_at}, "a livestream without a start was given one, or lost its format"
+    assert all(after_rows[i].actual_start_at is None and after_rows[i].content_type == "live" for i in unavailable_ids), "an unavailable livestream was dated or reclassified"
+    report["incompleteMetadata"] = {"datedLivestreamsAskedAbout": len(asked & dated), "withoutLiveStreamingDetails": len(incomplete_ids), "omittedByYoutube": len(omitted_ids), "startsChanged": 0,
+                                    "formatsChanged": 0, "undatedLivestreamsStillUndated": len(undated_before), "reportDate": degraded_day}
+
     # --- 5. Ranking Reducer: the persisted results the API reads ---------------------------------------------------------------------------------------------------------------
     ranking_reducer._build_and_persist_video_rankings(report_date=today, generated_at=datetime.now(TOKYO).isoformat())
 
@@ -431,6 +466,7 @@ def build(args, catalog: dict) -> dict:
                                        "japanTime": v["start"].astimezone(TOKYO).strftime("%H:%M:%S"),
                                        "creatorId": catalog["rows"][video_id]["creatorId"], "title": catalog["rows"][video_id]["title"]}
                          for video_id, v in catalog["authentic"].items() if video_id not in set(missing)}  # only the livestreams that carry a stored start
+    report["_omitted"] = sorted(omitted_ids)  # the dated livestreams YouTube was made to omit: the real code's "no data returned" warning for exactly these is expected
     report["_stores"] = {"s3": s3}
     return report
 
@@ -501,11 +537,11 @@ def main() -> int:
         with contextlib.redirect_stdout(tee):
             report = build(args, catalog)
         no_data = "Warning: no data returned for video ID(s): "
-        declared = [line for line in tee.problems if line.startswith(no_data) and all(i.strip().startswith(UNAVAILABLE_PREFIX) for i in line[len(no_data):].split(","))]  # the one expected warning, for the unavailable livestreams only
+        declared = [line for line in tee.problems if line.startswith(no_data) and all(i.strip().startswith(UNAVAILABLE_PREFIX) or i.strip() in report["_omitted"] for i in line[len(no_data):].split(","))]  # the one expected warning, for the unavailable (and deliberately omitted) livestreams only
         undeclared = [line for line in tee.problems if line not in declared]
         assert not undeclared, f"the real code logged warnings or errors during the run: {undeclared[:5]}"  # no undeclared warning is accepted
         report["warningsAndErrors"] = undeclared
-        report["declaredWarnings"] = {"noDataForUnavailableLivestreams": len(declared)}
+        report["declaredWarnings"] = {"noDataForUnavailableLivestreams": len(declared), "omittedByTheDegradedObservation": len(report["_omitted"])}
         if args.report:
             args.report.write_text(json.dumps({k: v for k, v in report.items() if not k.startswith("_")}, indent=1, ensure_ascii=False), encoding="utf-8")
         print("STACK-VERIFIED " + json.dumps({"persistence": report["persistence"]["storedExactlyInVideoMasterAndManifest"], "of": report["persistence"]["authenticLivestreams"],
