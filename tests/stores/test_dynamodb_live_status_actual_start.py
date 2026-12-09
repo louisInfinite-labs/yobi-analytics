@@ -112,3 +112,13 @@ def test_a_completion_with_a_start_costs_a_second_request_only_when_another_time
         assert calls == ["UpdateItem"] * expected
     calls.clear()
     assert set_video_live_status("absent", "completed", START) is False and calls == ["UpdateItem"] * 2
+
+
+@pytest.mark.parametrize("later", [None, "", "garbage", "2026-10-14T15:30:00"])
+def test_a_stored_start_is_never_nulled_or_replaced_by_a_completion_with_missing_or_unusable_metadata(table, later):
+    """A stream that later turns private or returns incomplete details reports no usable start: the stored one stays exactly as it is."""
+    _store(actual_start_at=START)
+
+    assert set_video_live_status("v1", "completed", later) is True
+
+    assert _item(table)["actualStartAt"] == START and _item(table)["liveStatus"] == "completed"

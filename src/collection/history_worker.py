@@ -581,6 +581,11 @@ def _build_scheduler_baselines(
             # FORMAT decided before the start is sticky: broadcast status changes, the format does not. Only a running observation is held;
             # an upcoming or ended one is a fresh, definitive reading and still replaces the stored value.
             observed_content_type, observed_live_status = "upload", None
+        elif existing.content_type == "live" and existing.actual_start_at is not None and row.content_type == "upload":
+            # F37: a stored start proves a livestream (only a livestream is ever given one; a Premiere or upload gets none), so an "upload" reading of this
+            # row is incomplete metadata from YouTube (no liveStreamingDetails). The stored format and status stay: otherwise On this day would date the
+            # video by publishedAt, not by its real start, until a later observation corrects it.
+            observed_content_type, observed_live_status = existing.content_type, existing.live_status
         resolved_content_type = observed_content_type if observed_content_type is not None else existing.content_type
         # F37: an observation that is already being written (this scheduler update) also carries the stream's real start. First write wins: a
         # stream starts once, so a stored value is kept as it is -- re-fetching the same time never changes the record, and no write exists

@@ -307,3 +307,23 @@ def test_integers_beyond_the_c_int_range_are_client_errors_not_server_errors(mon
             read_api.parse_on_this_day_month_day(month, day)
         assert api_handler.lambda_handler(f37_events.event("emma", {"month": month, "day": day}), None)["statusCode"] == 400
     assert read_api.parse_on_this_day_month_day("2", "29") == (2, 29)  # a valid leap day is unaffected
+
+
+@pytest.mark.parametrize("stored", [None, "", "   ", 0, 1.5, [], {}, "garbage", "2025-09-15T00:30:00", "0000-00-00T00:00:00+00:00", "2025-13-45T99:00:00Z"])
+def test_a_livestream_whose_stored_start_is_missing_or_unusable_is_undated_not_a_crash_nor_a_guessed_date(monkeypatch, stored):
+    """A null, absent, non-string, malformed or offset-less actualStartAt never raises, never borrows publishedAt, and never hides the other rows."""
+    bad = _live("bad", None, published="2025-09-15T09:00:00+00:00")
+    bad["actualStartAt"] = stored  # the key is present with an unusable value (a hand-edited or corrupted record), not merely absent
+    _wire(monkeypatch, [bad, _live("good", "2025-09-14T15:30:00+00:00", published="2020-01-01T00:00:00+00:00")])
+
+    result = _query(9, 15)
+
+    assert _ids(result) == [["good"]]  # 15:30 UTC on the 14th is the 15th in Tokyo; the unusable one is not placed on any day
+    assert result["coverage"]["undatedLivestreams"] == 1
+
+
+def test_a_known_start_is_dated_in_tokyo_and_an_undated_neighbour_does_not_disturb_it(monkeypatch):
+    """The JST date comes from the stored instant; the UTC date of the same instant is a different day and is not used."""
+    _wire(monkeypatch, [_live("known", "2025-09-14T15:30:00+00:00"), _live("unknown", None, published="2025-09-14T15:30:00+00:00")])
+    assert _ids(_query(9, 15)) == [["known"]] and _ids(_query(9, 14)) == []
+    assert _query(9, 15)["coverage"]["undatedLivestreams"] == 1
