@@ -97,6 +97,15 @@ def test_a_retried_day_asks_youtube_nothing_and_a_different_later_answer_changes
     assert stack_report["preservation"]["changed"] == 0 and stack_report["preservation"]["datedBefore"] == stack_report["preservation"]["datedAfter"] >= 40
 
 
+def test_incomplete_or_missing_youtube_metadata_changes_no_start_and_no_format(stack_report):
+    """PR #185: a dated livestream YouTube answers without liveStreamingDetails, or omits (private/deleted), keeps its stored start, content type and status; an undated one stays undated."""
+    incomplete = stack_report["incompleteMetadata"]
+    assert incomplete["withoutLiveStreamingDetails"] >= 1 and incomplete["omittedByYoutube"] >= 1  # the degraded observation really reached both kinds
+    assert incomplete["startsChanged"] == 0 and incomplete["formatsChanged"] == 0
+    assert incomplete["undatedLivestreamsStillUndated"] >= 3  # the unavailable livestreams (and any not yet reached) were never given a date
+    assert stack_report["declaredWarnings"]["omittedByTheDegradedObservation"] == incomplete["omittedByYoutube"]
+
+
 def test_the_lifecycle_stores_the_authentic_start_of_a_stream_that_ends(stack_report):
     """Live -> ended through the real Lifecycle: the stored start equals YouTube's."""
     life = stack_report["lifecycle"]
