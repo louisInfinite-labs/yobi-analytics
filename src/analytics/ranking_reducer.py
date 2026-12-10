@@ -31,7 +31,7 @@ from analytics.video_ranking_result import build_video_ranking_result
 from stores.video_ranking_store import S3VideoRankingStore, VideoRankingStoreError
 from tracking.tracking_manifest import S3TrackingManifestStore, discovered_dates_by_video
 from tracking.video_master import VALID_CONTENT_TYPES, VALID_LIVE_STATUSES
-from tracking.video_topics import OTHER_TOPIC, TOPIC_IDS
+from tracking.video_topics import OTHER_TOPIC, accepts_stored_topic
 
 _TIME_ZONE = "Asia/Tokyo"
 
@@ -104,7 +104,7 @@ def _build_and_persist_video_rankings(*, report_date: date, generated_at: str) -
             active_entries.extend(entry for entry in manifest_store.read_shard(shard) if entry.active)
 
         topic_by_video = {
-            entry.video_id: (entry.topic if entry.topic in TOPIC_IDS else OTHER_TOPIC) for entry in active_entries
+            entry.video_id: (entry.topic if accepts_stored_topic(entry.topic) else OTHER_TOPIC) for entry in active_entries
         }
         content_type_by_video = {
             entry.video_id: (entry.content_type if entry.content_type in VALID_CONTENT_TYPES else None)

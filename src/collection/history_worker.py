@@ -18,7 +18,7 @@ from tracking.video_master import (
     is_classification_incomplete,
     normalize_actual_start,
 )
-from tracking.video_topics import OTHER_TOPIC, TOPIC_IDS
+from tracking.video_topics import OTHER_TOPIC, accepts_stored_topic
 from collection.youtube_client import get_video_statistics
 
 # Home API-data migration: ranking/Home filters (contentType, liveStatus) are only ever learned by observing a
@@ -332,7 +332,7 @@ def _resolve_manifest_topics(entries) -> dict[str, str]:
     both write straight to Video Master, which publish_tracking_manifest
     then carries onto every subsequent manifest object unchanged.
     """
-    return {entry.video_id: entry.topic if entry.topic in TOPIC_IDS else OTHER_TOPIC for entry in entries}
+    return {entry.video_id: entry.topic if accepts_stored_topic(entry.topic) else OTHER_TOPIC for entry in entries}
 
 
 def _carry_forward_non_due_rows(

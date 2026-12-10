@@ -35,7 +35,7 @@ from typing import Any, Mapping
 from analytics.history_ranking import exact_gains
 from stores.history_store import EXACT_ANCHOR_DAYS, HistoryRow
 from tracking.video_master import VALID_CONTENT_TYPES, VALID_LIVE_STATUSES
-from tracking.video_topics import OTHER_TOPIC, TOPIC_IDS, LiveSet
+from tracking.video_topics import OTHER_TOPIC, TOPIC_IDS, LiveSet, accepts_stored_topic
 
 TOTAL_METRIC = "total"
 GROWTH_METRICS = tuple(f"{days}d" for days in EXACT_ANCHOR_DAYS)  # ("1d", "7d", "30d")
@@ -131,7 +131,7 @@ def _topic_for(video_id: str, topic_by_video: Mapping[str, str]) -> str:
     _resolve_manifest_topics' own fallback, applied here at read-of-the-
     mapping time instead of at manifest-resolution time)."""
     topic = topic_by_video.get(video_id)
-    return topic if topic in TOPIC_IDS else OTHER_TOPIC
+    return topic if accepts_stored_topic(topic) else OTHER_TOPIC
 
 
 def _content_type_for(video_id: str, content_type_by_video: Mapping[str, str | None]) -> str | None:
