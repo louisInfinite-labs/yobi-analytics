@@ -16,7 +16,7 @@ from moto import mock_aws
 from analytics import ranking_reducer
 from analytics.video_ranking import rank_video_rows
 from stores import dynamodb_store
-from stores.history_store import HISTORY_SHARD_COUNT, HistoryRow, S3HistoryStore, partition_history_rows
+from stores.history_store import HISTORY_SHARD_COUNT, HistoryRow, S3HistoryStore, daily_history_key, partition_history_rows
 from stores.video_ranking_store import S3VideoRankingStore, VideoRankingStoreError
 from tracking.tracking_manifest import S3TrackingManifestStore, TrackingManifestError, publish_tracking_manifest
 
@@ -321,3 +321,22 @@ def test_a_successful_build_returns_the_values_the_next_state_needs(wired_bucket
     result = ranking_reducer.lambda_handler({"reportDate": REPORT_DATE.isoformat(), "ownerToken": "exec-1"}, None)
 
     assert result == {"date": "2026-09-29", "reportDate": "2026-09-29", "ownerToken": "exec-1"}
+
+
+def test_a_missing_history_shard_for_the_report_date_fails_the_task(wired_bucket, monkeypatch):
+    """Every shard is written, even empty, before the reducer runs: one that is absent means creators are missing from the result."""
+    wired_bucket.delete_object(Bucket=BUCKET, Key=daily_history_key(REPORT_DATE, HISTORY_SHARD_COUNT - 1))
+
+    with pytest.raises(RuntimeError, match="history shards are missing"):
+        _run_reduce_task(monkeypatch)
+
+
+def test_a_missing_anchor_shard_is_a_gap_not_a_failure(wired_bucket, monkeypatch):
+    """An older day may legitimately be incomplete; growth for those videos is unknown, the ranking is still built."""
+    for shard in range(HISTORY_SHARD_COUNT):
+        wired_bucket.delete_object(Bucket=BUCKET, Key=daily_history_key(REPORT_DATE - timedelta(days=7), shard))
+
+    _run_reduce_task(monkeypatch)
+
+    result = S3VideoRankingStore(BUCKET, s3_client=wired_bucket).read_result(REPORT_DATE, "creator_a")
+    assert {row["videoId"] for row in result["videos"]} == {"v1", "v2"}

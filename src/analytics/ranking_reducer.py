@@ -77,7 +77,7 @@ def _build_and_persist_video_rankings(*, report_date: date, generated_at: str) -
     the exact D-1/D-7/D-30 anchors) and the full tracking manifest (topic,
     discovered_at) fresh, here.
 
-    A failed build, or one that writes no ranking at all, raises: this is the
+    A failed build, one that lacks any of the date's history shards, or one that writes no ranking at all, raises: this is the
     ReduceRankings task's only product, so reporting success would hide that the
     date has no rankings. terraform/history.tf's Catch on ReduceRankings then
     records the date FAILED (MarkExecutionFailed), which a rerun may reclaim
@@ -94,6 +94,11 @@ def _build_and_persist_video_rankings(*, report_date: date, generated_at: str) -
         today_rows: list[HistoryRow] = []
         anchor_rows_by_days: dict[int, list[HistoryRow]] = {days: [] for days in EXACT_ANCHOR_DAYS}
         active_entries = []
+        # Every shard of the report date is written, even empty, before this task runs: an absent one would silently drop
+        # creators from the result. (An absent anchor day is a genuine gap and only leaves that growth unknown.)
+        missing = [shard for shard in range(HISTORY_SHARD_COUNT) if not history_store.shard_exists(report_date, shard)]
+        if missing:
+            raise RuntimeError(f"history shards are missing for the date: {missing}")
         for shard in range(HISTORY_SHARD_COUNT):
             today_rows.extend(history_store.read_daily_shard(report_date, shard))
             for days in EXACT_ANCHOR_DAYS:
