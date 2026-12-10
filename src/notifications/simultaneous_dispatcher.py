@@ -365,7 +365,7 @@ def _resolve_recipients(
         collect(live_reminder.creator_reminder_key(creator_id, live_reminder.ALL_TOPICS_SCOPE), creator_records)
         if entry is not None and entry.topic is not None:
             try:
-                collect(live_reminder.creator_reminder_key(creator_id, entry.topic), creator_records)
+                collect(live_reminder.creator_reminder_key(creator_id, entry.topic, stored=True), creator_records)
             except live_reminder.ClientError:
                 pass  # a topic the backend no longer reminds on: nothing can be stored under it
         collect(live_reminder.stream_override_key(video_id), override_records)
