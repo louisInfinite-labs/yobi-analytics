@@ -79,6 +79,7 @@ jobs:
           tests/scripts/analysis/test_proposed_topic_classification.py
           tests/tracking/test_video_topics.py
           tests/tracking/test_topic_taxonomy_catalog.py
+          tests/tracking/test_stored_topics_survive_unreadable_catalog.py
           tests/search/test_video_search.py
           tests/search/test_query_normalization.py
           tests/api/test_video_search_api.py
