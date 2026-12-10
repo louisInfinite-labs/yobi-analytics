@@ -77,12 +77,11 @@ def _build_and_persist_video_rankings(*, report_date: date, generated_at: str) -
     the exact D-1/D-7/D-30 anchors) and the full tracking manifest (topic,
     discovered_at) fresh, here.
 
-    A failure anywhere here is deliberately never allowed to propagate: this
-    is a separate, additive concern from the execution-lock renewal this
-    Lambda also performs, the same reasoning history_worker_handler.
-    _collect_subscriber_snapshot_if_configured already applies to R3/R4 --
-    a video-ranking-only problem must never fail the ReduceRankings task
-    (which would also abort MarkExecutionComplete).
+    A failed build, or one that writes no ranking at all, raises: this is the
+    ReduceRankings task's only product, so reporting success would hide that the
+    date has no rankings. terraform/history.tf's Catch on ReduceRankings then
+    records the date FAILED (MarkExecutionFailed), which a rerun may reclaim
+    without forceRecovery, and the execution itself fails.
     """
     try:
         video_ranking_store = S3VideoRankingStore.from_environment()
@@ -138,6 +137,7 @@ def _build_and_persist_video_rankings(*, report_date: date, generated_at: str) -
         for row in today_rows:
             rows_by_creator.setdefault(row.creator_id, []).append(row)
 
+        written = 0
         for creator_id, creator_today_rows in rows_by_creator.items():
             catalog_rows = build_creator_video_catalog(
                 creator_today_rows,
@@ -159,10 +159,15 @@ def _build_and_persist_video_rankings(*, report_date: date, generated_at: str) -
             )
             if result is not None:
                 video_ranking_store.write_result(report_date, creator_id, result)
+                written += 1
+        if not written:
+            raise RuntimeError(f"no video ranking was written: {len(today_rows)} history rows for the date")
     except VideoRankingStoreError as exc:
         print(f"Warning: video ranking S3 write failed for reportDate={report_date.isoformat()}: {exc}")
-    except Exception as exc:  # noqa: BLE001 -- deliberate: see this function's own docstring
+        raise
+    except Exception as exc:  # noqa: BLE001 -- logged with the date, then re-raised
         print(f"Warning: video ranking build/persist failed unexpectedly for reportDate={report_date.isoformat()}: {exc}")
+        raise
 
 
 def _mark_execution_complete(event: dict[str, Any]) -> dict[str, Any]:

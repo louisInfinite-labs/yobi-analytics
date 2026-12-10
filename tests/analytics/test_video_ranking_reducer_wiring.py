@@ -17,8 +17,8 @@ from analytics import ranking_reducer
 from analytics.video_ranking import rank_video_rows
 from stores import dynamodb_store
 from stores.history_store import HISTORY_SHARD_COUNT, HistoryRow, S3HistoryStore, partition_history_rows
-from stores.video_ranking_store import S3VideoRankingStore
-from tracking.tracking_manifest import S3TrackingManifestStore, publish_tracking_manifest
+from stores.video_ranking_store import S3VideoRankingStore, VideoRankingStoreError
+from tracking.tracking_manifest import S3TrackingManifestStore, TrackingManifestError, publish_tracking_manifest
 
 BUCKET = "test-history-bucket"
 REGION = "ap-northeast-1"
@@ -275,3 +275,49 @@ def test_a_completed_livestream_without_a_start_keeps_its_other_metadata_and_rea
     monkeypatch.setattr(read_api.S3VideoRankingStore, "from_environment_or_default", classmethod(lambda cls, **kw: S3VideoRankingStore(BUCKET, s3_client=wired_bucket)))
     answer = read_api.get_creator_videos_on_this_day({"creatorId": "creator_a", "month": "9", "day": "15"}, now=__import__("datetime").datetime(2026, 10, 28, tzinfo=__import__("datetime").timezone.utc))
     assert [[v["videoId"] for v in year["videos"]] for year in answer["years"]] == [["v1"]] and answer["coverage"]["undatedLivestreams"] == 1
+
+
+# --- a build that produced nothing must fail the ReduceRankings task, not report success ---
+
+
+def _run_reduce_task(monkeypatch) -> None:
+    """The ReduceRankings invocation as Step Functions makes it, with only the lock renewal stubbed out."""
+    monkeypatch.setattr(ranking_reducer.execution_lock, "renew_execution_lock", lambda **kwargs: None)
+    ranking_reducer.lambda_handler({"reportDate": REPORT_DATE.isoformat(), "ownerToken": "exec-1"}, None)
+
+
+def test_a_build_error_fails_the_task(wired_bucket, monkeypatch, capsys):
+    def broken(self, shard):
+        raise TrackingManifestError("Manifest entry has invalid 'contentType'")
+
+    monkeypatch.setattr(S3TrackingManifestStore, "read_shard", broken)
+
+    with pytest.raises(TrackingManifestError):
+        _run_reduce_task(monkeypatch)
+    assert "video ranking build/persist failed" in capsys.readouterr().out
+
+
+def test_a_failed_ranking_write_fails_the_task(wired_bucket, monkeypatch, capsys):
+    def refused(self, report_date, creator_id, payload):
+        raise VideoRankingStoreError("AccessDenied")
+
+    monkeypatch.setattr(S3VideoRankingStore, "write_result", refused)
+
+    with pytest.raises(VideoRankingStoreError):
+        _run_reduce_task(monkeypatch)
+    assert "video ranking S3 write failed" in capsys.readouterr().out
+
+
+def test_a_date_without_any_history_rows_fails_the_task(wired_bucket, monkeypatch):
+    monkeypatch.setattr(S3HistoryStore, "read_daily_shard", lambda self, collection_date, shard: [])
+
+    with pytest.raises(RuntimeError, match="no video ranking was written"):
+        _run_reduce_task(monkeypatch)
+
+
+def test_a_successful_build_returns_the_values_the_next_state_needs(wired_bucket, monkeypatch):
+    monkeypatch.setattr(ranking_reducer.execution_lock, "renew_execution_lock", lambda **kwargs: None)
+
+    result = ranking_reducer.lambda_handler({"reportDate": REPORT_DATE.isoformat(), "ownerToken": "exec-1"}, None)
+
+    assert result == {"date": "2026-09-29", "reportDate": "2026-09-29", "ownerToken": "exec-1"}
