@@ -70,6 +70,15 @@ def run_daily_shards(
         )
 
 
+def complete_history_day(day: date) -> None:
+    """What the Step Functions Map leaves before ReduceRankings: every shard of the date has a file, empty where nothing was collected.
+    Call it just before a ranking build: a later run_daily_shards of the same date would treat these shards as already collected."""
+    store = S3HistoryStore(BUCKET)
+    for shard in range(HISTORY_SHARD_COUNT):
+        if not store.shard_exists(day, shard):
+            store.write_daily_shard(day, shard, [])
+
+
 def publish_manifest_from_master(s3) -> None:
     """The collector's full manifest rebuild from the authoritative Video Master listing."""
     publish_tracking_manifest(dynamodb_store.load_videos(), S3TrackingManifestStore(BUCKET, s3_client=s3), current_starts=dynamodb_store.read_current_starts)

@@ -19,7 +19,7 @@ from scripts.backfill import rollback_video_actual_start as rollback
 from stores import dynamodb_store
 from stores.video_ranking_store import S3VideoRankingStore
 from tests.f37_validation import frozen_clock as clock
-from tests.f37_validation.pipeline_env import BUCKET, CREATOR, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
+from tests.f37_validation.pipeline_env import complete_history_day, BUCKET, CREATOR, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
 from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa: F401  (the fixture and its helpers)
     IDS, START, _backfill, _items, _manifest, _store, _youtube, world,
 )
@@ -273,6 +273,7 @@ def test_a_successful_rollback_leaves_no_removed_date_at_any_report_date(world, 
     _backfill(world, tmp_path)
     run_daily_shards(world, monkeypatch, {video_id: NO_START for video_id in IDS}, older)
     run_daily_shards(world, monkeypatch, {video_id: NO_START for video_id in IDS}, yesterday_in_tokyo())
+    complete_history_day(older)
     ranking_reducer._build_and_persist_video_rankings(report_date=older, generated_at="2026-11-05T18:05:00+09:00")  # noqa: SLF001
     _build_rankings()
     assert _recent(reportDate=older.isoformat())[TARGET] == START and _recent()[TARGET] == START
@@ -295,6 +296,7 @@ def test_verify_reports_an_older_report_date_that_still_shows_a_removed_date(wor
     assert _run(tmp_path, "--execute", "--yes") == 1
     item = dynamodb_store.get_video(TARGET)
     _set_manifest(world, TARGET, START, None)  # a copy nothing stands behind in Video Master, only long enough to publish it
+    complete_history_day(older)
     ranking_reducer._build_and_persist_video_rankings(report_date=older, generated_at="2026-12-01T12:05:00+09:00")  # noqa: SLF001
     _set_manifest(world, TARGET, None, None)
     assert item.actual_start_at is None and _recent(reportDate=older.isoformat())[TARGET] == START
