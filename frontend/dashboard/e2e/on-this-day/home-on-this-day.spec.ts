@@ -510,6 +510,50 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     })
   }
 
+  test("a two-line title keeps the creator name and the whole date line inside the shelf", async ({ page }) => {
+    const rec = await openHome(page)
+    await toggle(page).click()
+    await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
+    const thumbnailHeights = () =>
+      page.locator(".oshi-memories__card .oshi-video-card__thumbnail").evaluateAll((nodes) => [...new Set(nodes.map((node) => Math.round(node.getBoundingClientRect().height)))])
+    // One card keeps its short title while its neighbours wrap: thumbnails must still line up.
+    await page.locator(".oshi-memories__card .oshi-video-card__title").evaluateAll((nodes) => {
+      nodes.slice(1).forEach((node) => (node.textContent = "A long memory title that certainly wraps onto a second line of its card, as real stream titles do"))
+    })
+    expect(await thumbnailHeights()).toHaveLength(1)
+    // The fixture titles are short; real ones wrap. Layout only, so the text is replaced in place.
+    await page.locator(".oshi-memories__card .oshi-video-card__title").evaluateAll((nodes) => {
+      for (const node of nodes) node.textContent = "A long memory title that certainly wraps onto a second line of its card, as real stream titles do"
+    })
+    await page.locator(".oshi-memories__card").first().scrollIntoViewIfNeeded()
+
+    const cards = await page.locator(".oshi-memories__card .oshi-video-card").evaluateAll((nodes) =>
+      nodes.map((card) => {
+        const shelf = card.closest(".oshi-videos__list")!.parentElement!.getBoundingClientRect()
+        const box = (name: string) => card.querySelector(`.oshi-video-card__${name}`)!.getBoundingClientRect()
+        const limit = Math.min(shelf.bottom, card.getBoundingClientRect().bottom) + 0.5
+        return {
+          titleLines: Math.round(box("title").height / 14),
+          creatorVisible: box("creator").height > 0 && box("creator").bottom <= limit,
+          dateVisible: box("meta").height > 0 && box("meta").bottom <= limit,
+          thumbnailHeight: Math.round(box("thumbnail").height),
+          thumbnailWidth: Math.round(box("thumbnail").width),
+        }
+      }),
+    )
+    expect(cards.length).toBeGreaterThan(0)
+    for (const card of cards) {
+      expect(card).toMatchObject({ titleLines: 2, creatorVisible: true, dateVisible: true })
+      // The thumbnail gives up the few pixels the extra line needs, and stays a recognisable picture.
+      expect(card.thumbnailHeight).toBeGreaterThan(card.thumbnailWidth * 0.45)
+    }
+    await expect
+      .poll(() => page.locator(".oshi-memories__card img").first().evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+      .toBe(true)
+    await shot(page, "15-two-line-titles")
+    expectIsolated(rec)
+  })
+
   test("opening a memory uses the normal video selection path", async ({ page }) => {
     const rec = await openHome(page)
     await toggle(page).click()

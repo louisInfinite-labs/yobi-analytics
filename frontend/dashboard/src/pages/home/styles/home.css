@@ -1539,6 +1539,28 @@
   height: 100%;
 }
 
+/* These cards carry one text line more than the shelf's (the creator's name), which pushed the date below the shelf when a title wraps to two
+   lines. Here the text keeps its natural height and the thumbnail gives up the difference (object-fit: cover crops it). */
+.oshi-memories__card .oshi-video-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.oshi-memories__card .oshi-video-card__thumbnail {
+  flex: 0 1 auto;
+
+  min-height: 0;
+}
+
+.oshi-memories__card .oshi-video-card__body {
+  flex: 0 0 auto;
+}
+
+/* Two title lines are reserved, so cards with a short title keep the same thumbnail height as their neighbours. */
+.oshi-memories__card .oshi-video-card__title {
+  min-height: 28px;
+}
+
 .oshi-memories__note {
   flex: 0 0 200px;
 
