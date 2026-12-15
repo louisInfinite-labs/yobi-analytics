@@ -138,3 +138,25 @@ def test_other_is_never_a_reminder_topic():
 
     with pytest.raises(live_reminder.ClientError):
         live_reminder.parse_reminder_scope("other", stored=True)
+
+
+def test_a_topic_retired_once_the_catalog_recovers_does_not_stop_candidate_collection(monkeypatch):
+    """A schedule read during the outage keeps its topic; if the catalog is readable again by the time the keys are built and no longer
+    holds it, that one topic lookup is skipped and every other reminder of the invocation is still collected."""
+    from notifications import reminder_candidates
+
+    queried: list[str] = []
+    monkeypatch.setattr(reminder_candidates.remote_config_store, "list_by_key", lambda key: queried.append(key) or [])
+    streams = {
+        "v1": live_reminder.StreamScheduleEntry("creator_a", 1_800_000_000_000, topic="not_a_topic"),
+        "v2": live_reminder.StreamScheduleEntry("creator_b", 1_800_000_000_000),
+    }
+
+    reminder_candidates.find_candidates(streams, set(), now_ms=1_800_000_000_000, window_ms=60_000)
+
+    assert queried == [
+        "creatorReminder#creator_a#all",
+        "streamOverride#v1",
+        "creatorReminder#creator_b#all",
+        "streamOverride#v2",
+    ]
