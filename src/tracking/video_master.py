@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from stores.json_store import DATA_DIR, JsonStoreError, load_json_list, write_json_list
-from tracking.video_topics import TOPIC_IDS
+from tracking.video_topics import accepts_stored_topic
 
 # DATA_DIR defaults to this package's own directory locally, but is overridden
 # to /tmp on Lambda, where the deployment package itself is read-only (see
@@ -308,7 +308,7 @@ def _validated_topic(value: object, video_id: str) -> str | None:
     """
     if value is None:
         return None
-    if not isinstance(value, str) or value not in TOPIC_IDS:
+    if not accepts_stored_topic(value):
         raise VideoMasterError(f"Video {video_id!r} has invalid 'topic': {value!r}")
     return value
 

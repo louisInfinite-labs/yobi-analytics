@@ -355,6 +355,15 @@ TOPICS = _TopicsView()
 TOPIC_IDS = LiveSet(lambda: current_taxonomy().ids)
 
 
+def accepts_stored_topic(value: object) -> bool:
+    """Whether an already-stored topic is kept as it is: a live catalog id, or -- while the catalog has never been readable, when the
+    fallback ids cannot tell a retired id from a real one -- any non-empty string. Values arriving from a client use TOPIC_IDS."""
+    if not isinstance(value, str) or not value:
+        return False
+    taxonomy = current_taxonomy()
+    return value in taxonomy.ids or taxonomy.source == "fallback"
+
+
 def classify_video_topic(title: str) -> str:
     """Return the single primary topic id for a video title, `other` when nothing matches."""
     normalized = unicodedata.normalize("NFKC", title).casefold()

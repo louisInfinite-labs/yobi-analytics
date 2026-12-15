@@ -14,7 +14,7 @@ from botocore.exceptions import ClientError
 from analytics.history_ranking import UNKNOWN_DISCOVERED_DATE
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video
 from tracking.video_master import VALID_ACTIVITY_STATES, VALID_CONTENT_TYPES, VALID_LIVE_STATUSES
-from tracking.video_topics import TOPIC_IDS
+from tracking.video_topics import accepts_stored_topic
 
 MANIFEST_PREFIX = "catalog/current"
 # Parquet schema metadata key holding a value unique to one serialization (see serialize_manifest). Readers ignore it.
@@ -516,7 +516,7 @@ def _validate_entry(entry: ManifestEntry) -> None:
         raise TrackingManifestError(f"Manifest entry has invalid 'publishedAt': {entry!r}")
     if entry.activity_state is not None and entry.activity_state not in VALID_ACTIVITY_STATES:
         raise TrackingManifestError(f"Manifest entry has invalid 'activityState': {entry!r}")
-    if entry.topic is not None and entry.topic not in TOPIC_IDS:
+    if entry.topic is not None and not accepts_stored_topic(entry.topic):
         raise TrackingManifestError(f"Manifest entry has invalid 'topic': {entry!r}")
     if entry.content_type is not None and entry.content_type not in VALID_CONTENT_TYPES:
         raise TrackingManifestError(f"Manifest entry has invalid 'contentType': {entry!r}")

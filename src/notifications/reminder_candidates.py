@@ -134,7 +134,10 @@ def find_candidates(
     for video_id, entry in streams.items():
         collect(live_reminder.creator_reminder_key(entry.creator_id, live_reminder.ALL_TOPICS_SCOPE), creator_records)
         if entry.topic is not None:
-            collect(live_reminder.creator_reminder_key(entry.creator_id, entry.topic), creator_records)
+            try:
+                collect(live_reminder.creator_reminder_key(entry.creator_id, entry.topic, stored=True), creator_records)
+            except live_reminder.ClientError:
+                pass  # the catalog recovered and retired this topic: nothing can be stored under it
         collect(live_reminder.stream_override_key(video_id), override_records)
 
     candidates: dict[str, dict[str, live_reminder.ResolvedReminder]] = {}

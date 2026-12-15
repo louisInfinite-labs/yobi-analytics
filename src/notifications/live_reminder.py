@@ -75,7 +75,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
-from tracking.video_topics import OTHER_TOPIC, TOPIC_IDS, LiveSet
+from tracking.video_topics import OTHER_TOPIC, TOPIC_IDS, LiveSet, accepts_stored_topic
 
 CREATOR_REMINDER_KEY_PREFIX = "creatorReminder#"
 STREAM_OVERRIDE_KEY_PREFIX = "streamOverride#"
@@ -250,20 +250,27 @@ def parse_key_part(raw: Any, *, name: str) -> str:
     return raw
 
 
-def parse_reminder_scope(raw: Any) -> str:
+def _is_reminder_topic(raw: Any, *, stored: bool) -> bool:
+    """A canonical reminder topic. `stored` = read back from our own records, which an unreadable catalog must not reject."""
+    if not isinstance(raw, str):
+        return False
+    return raw != OTHER_TOPIC and accepts_stored_topic(raw) if stored else raw in REMINDER_TOPIC_IDS
+
+
+def parse_reminder_scope(raw: Any, *, stored: bool = False) -> str:
     """Validate a reminder scope: "all" (creator-level 全部) or a canonical
     video topic id (REMINDER_TOPIC_IDS) -- the same machine id
     the frontend and GET /topics use. A topic the backend doesn't classify
     is rejected: it cannot match any stream, so a stored item would be dead."""
-    if raw == ALL_TOPICS_SCOPE or (isinstance(raw, str) and raw in REMINDER_TOPIC_IDS):
+    if raw == ALL_TOPICS_SCOPE or _is_reminder_topic(raw, stored=stored):
         return raw
     raise ClientError(f"scope must be {ALL_TOPICS_SCOPE!r} or one of {sorted(REMINDER_TOPIC_IDS)}, got {raw!r}")
 
 
-def creator_reminder_key(creator_id: str, scope: str) -> str:
+def creator_reminder_key(creator_id: str, scope: str, *, stored: bool = False) -> str:
     """The config key of one creator-level (scope "all") or creator + topic reminder item."""
     creator_id = parse_key_part(creator_id, name="creatorId")
-    scope = parse_reminder_scope(scope)
+    scope = parse_reminder_scope(scope, stored=stored)
     return f"{CREATOR_REMINDER_KEY_PREFIX}{creator_id}{KEY_SEPARATOR}{scope}"
 
 
@@ -336,7 +343,7 @@ def parse_reminder_settings(
             if len(parts) != 3 or parts[0] + KEY_SEPARATOR != CREATOR_REMINDER_KEY_PREFIX:
                 raise ClientError(f"malformed creator reminder key {key!r}")
             creator_id = parse_key_part(parts[1], name="creatorId")
-            scope = parse_reminder_scope(parts[2])
+            scope = parse_reminder_scope(parts[2], stored=True)
             setting = _stamped(parse_live_reminder_setting(record["value"], context=key), record)
         except ClientError:
             invalid.append(key)
@@ -383,7 +390,7 @@ def _parse_schedule_entries(raw: Any, first_seen: dict[str, FirstSeen] | None = 
             raise ClientError(f"streamSchedule[{video_id!r}].scheduledStartMs is required and must be an integer (epoch ms)")
         # Optional: a snapshot written before topics were tracked has none.
         topic = value.get("topic")
-        if topic is not None and (not isinstance(topic, str) or topic not in REMINDER_TOPIC_IDS):
+        if topic is not None and not _is_reminder_topic(topic, stored=True):
             raise ClientError(f"streamSchedule[{video_id!r}].topic must be one of {sorted(REMINDER_TOPIC_IDS)} or null, got {topic!r}")
         # Optional and lenient: a missing or non-string title only means the notification body falls back; it never invalidates the snapshot.
         raw_title = value.get("title")
