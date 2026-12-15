@@ -20,7 +20,7 @@ from api import api_handler
 from stores import dynamodb_store
 from stores.history_store import HistoryRow, S3HistoryStore, partition_history_rows, shard_for_video
 from tests.f37_validation.pipeline_env import (
-    BUCKET, CREATOR, REGION, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo,
+    BUCKET, CREATOR, REGION, complete_history_day, create_world, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo,
 )
 from tests import f37_events
 from tracking.tracking_manifest import S3TrackingManifestStore, manifest_key
@@ -81,6 +81,7 @@ def _seed_scenario(world, monkeypatch) -> date:
         "up-1": _observation("upload", None, "2025-03-15T09:00:00Z"),
         "sh-1": _observation("short", None, "2024-03-15T02:00:00Z"),
     }, report_date)
+    complete_history_day(report_date)
     ranking_reducer._build_and_persist_video_rankings(report_date=report_date, generated_at=GENERATED_AT)
     return report_date
 
@@ -175,6 +176,7 @@ def test_new_reducer_and_api_on_an_old_manifest_without_the_actual_start_column(
     rows = [HistoryRow(video_id=v, creator_id=CREATOR, view_count=10, observed_at=f"{report_date.isoformat()}T18:00:00+09:00", availability_status="available") for v in ("ls-old", "up-old")]
     for shard, shard_rows in partition_history_rows(rows).items():
         history.write_daily_shard(report_date, shard, shard_rows)
+    complete_history_day(report_date)
     ranking_reducer._build_and_persist_video_rankings(report_date=report_date, generated_at=GENERATED_AT)
 
     response = _get(f"/creators/{CREATOR}/videos/on-this-day", month=3, day=15, excludeShorts="false")
@@ -190,6 +192,7 @@ def test_the_new_daily_run_heals_an_old_schema_manifest_from_video_master(world,
     report_date = yesterday_in_tokyo()
     run_daily_shards(world, monkeypatch, {"ls-old": _observation("live", "completed", "2025-03-15T05:00:00Z"),
                                           "up-old": _observation("upload", None, "2025-03-15T09:00:00Z")}, report_date)
+    complete_history_day(report_date)
     ranking_reducer._build_and_persist_video_rankings(report_date=report_date, generated_at=GENERATED_AT)
 
     response = _get(f"/creators/{CREATOR}/videos/on-this-day", month=3, day=15, excludeShorts="false")

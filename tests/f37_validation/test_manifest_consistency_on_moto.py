@@ -23,7 +23,7 @@ from stores import dynamodb_store
 from stores.history_store import HISTORY_SHARD_COUNT, shard_for_video
 from stores.video_ranking_store import S3VideoRankingStore
 from tests import f37_events
-from tests.f37_validation.pipeline_env import BUCKET, CREATOR, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
+from tests.f37_validation.pipeline_env import complete_history_day, BUCKET, CREATOR, publish_manifest_from_master, run_daily_shards, yesterday_in_tokyo
 from tests.f37_validation.test_backfill_reconciliation_on_moto import (  # noqa: F401  (the fixture and its helpers)
     IDS, START, _backfill, _items, _manifest, _rollback, _store, _youtube, world,
 )
@@ -54,6 +54,7 @@ def _observe_all(world, monkeypatch) -> None:
 
 def _build_rankings() -> None:
     """The ranking reducer's build for the newest public report date, from whatever the manifest holds now."""
+    complete_history_day(yesterday_in_tokyo())
     ranking_reducer._build_and_persist_video_rankings(report_date=yesterday_in_tokyo(), generated_at="2026-11-25T18:05:00+09:00")  # noqa: SLF001
 
 

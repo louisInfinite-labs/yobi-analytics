@@ -23,7 +23,7 @@ from collection.history_worker import collect_history_shard
 from stores import dynamodb_store
 from stores.history_store import S3HistoryStore, shard_for_video
 from tests import f37_events
-from tests.f37_validation.pipeline_env import BUCKET, CREATOR, create_world, publish_manifest_from_master, yesterday_in_tokyo
+from tests.f37_validation.pipeline_env import complete_history_day, BUCKET, CREATOR, create_world, publish_manifest_from_master, yesterday_in_tokyo
 from tracking.tracking_manifest import S3TrackingManifestStore
 from tracking.video_master import Video
 
@@ -123,6 +123,7 @@ def test_authentic_starts_are_stored_to_the_second_and_listed_on_their_japan_dat
     youtube = _Youtube(entries)
 
     _run_the_daily_collection(world, youtube, day)
+    complete_history_day(day)
     ranking_reducer._build_and_persist_video_rankings(report_date=day, generated_at=f"{day.isoformat()}T18:05:00+09:00")  # noqa: SLF001
 
     stored = {v.video_id: v for v in dynamodb_store.load_videos()}
