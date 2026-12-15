@@ -444,6 +444,15 @@ jobs:
           src/shared/analytics/analytics.test.ts
           src/test/offlineGuard.test.ts
 
+      # Card layout can only be checked in a real browser. This one test runs against synthetic fixtures and a local dev server, offline-guarded
+      # by the config; the rest of that spec is not part of PR CI.
+      - name: Browser check of the On this day card layout (desktop, tablet, phone)
+        env:
+          E2E_BROWSER_CHANNEL: ""
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test --config=playwright.on-this-day.config.ts -g "a two-line title keeps the creator name"
+
   # The stable required check. Always runs (even when a test group failed or was skipped) and decides from the results:
   # a group whose scope was detected MUST have succeeded; a group whose scope was not detected must have been skipped.
   pr-required-check:
