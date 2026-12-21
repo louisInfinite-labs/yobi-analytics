@@ -206,7 +206,7 @@ export function OshiStatusPanel({ creatorId, status, feed, now, onSelectVideo, n
 
   return (
     <aside className="oshi-status" ref={panelRef}>
-      {/* The page's <h1> is the site's own name (Home is the site's home page, "/"); the creator being shown is a heading one level below. */}
+      {/* The page's <h1> is the site's own name (Home is the site's home page, "/"), visually hidden; the creator being shown is a heading one level below. */}
       <HomeSiteHeading />
       <div className="oshi-status__header">
         <div className="oshi-status__header-top">

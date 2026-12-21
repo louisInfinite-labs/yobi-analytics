@@ -1,7 +1,6 @@
-/** Home's site identity in the status column: the page heading (HomeSiteHeading: the site's name as the page's <h1>) is the column's first block
- * at every width, above the creator header, whose creator name is a heading one level below. The column carries no explanatory text: no site
- * description under the heading and no "About OshiYobi" feature list, at any width or in any language. The API never answers here: none of it
- * may depend on API data. */
+/** Home's site identity in the status column: the site's name is the page's one <h1> (HomeSiteHeading), visually hidden, above the creator header,
+ * whose creator name is a heading one level below. The column shows no title, description, live line, feature list or text link block at any
+ * width or in any language. The API never answers here: none of it may depend on API data. */
 import { render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { OshiStatusPanel } from "./OshiStatusPanel"
@@ -63,20 +62,22 @@ afterEach(() => {
 })
 
 describe("site identity in the status column", () => {
-  it.each([1280, 800, 412])("width %i: the site heading is the panel's first block and the page's one <h1>; the creator name is an <h2>", (width) => {
+  it.each([1280, 800, 412])("width %i: the hidden site heading is the page's one <h1>; the creator header is the first visible block; the creator name is an <h2>", (width) => {
     renderPanel(width)
     const panel = document.querySelector(".oshi-status")!
-    expect(panel.firstElementChild).toHaveClass("home-site-heading")
+    expect(panel.firstElementChild).toHaveClass("sr-only")
+    expect(panel.children[1]).toHaveClass("oshi-status__header")
+    expect(document.querySelector(".home-site-heading")).toBeNull()
     const h1 = screen.getAllByRole("heading", { level: 1 })
     expect(h1).toHaveLength(1)
     expect(h1[0]).toHaveTextContent("OshiYobi – 推しが呼んでる。")
     expect(screen.getByRole("heading", { level: 2, name: "藍沢エマ" })).toHaveClass("oshi-status__creator-name")
   })
 
-  it.each([1280, 800, 412])("width %i: Latest Activity is the column's last section, with the page links in the heading only", (width) => {
+  it.each([1280, 800, 412])("width %i: Latest Activity is the column's last section, and the panel has no text link block", (width) => {
     renderPanel(width)
     expect(columnOrder()).toEqual(["other", "other", "other", "recent"])
-    expect([...document.querySelectorAll(".oshi-status a")].map((a) => a.getAttribute("href"))).toEqual(["/schedule", "/setting", "/about"])
+    expect([...document.querySelectorAll(".oshi-status a")].map((a) => a.getAttribute("href"))).toEqual([])
   })
 
   it.each([
@@ -88,6 +89,18 @@ describe("site identity in the status column", () => {
     const text = document.querySelector(".oshi-status")!.textContent ?? ""
     for (const phrase of REMOVED[locale]) expect(text).not.toContain(phrase)
     expect(screen.queryByRole("list")).toBeNull()
+  })
+
+  it.each([
+    ["en", ["No creator is live right now.", "Live now:", "Starting within 24 hours", "Live Schedule", "More about OshiYobi"]],
+    ["zh-TW", ["目前沒有創作者在直播", "直播中：", "24 小時內開播", "直播時間表", "進一步了解 OshiYobi"]],
+    ["ja", ["現在配信中のクリエイターはいません", "配信中：", "24 時間以内", "配信スケジュール", "OshiYobi についてもっと見る"]],
+  ] as const)("%s: the visible heading, live line and link texts of the former block are gone", (locale, phrases) => {
+    window.localStorage.setItem("yobi.locale", locale)
+    resetAllSharedStateForTests()
+    renderPanel(1280)
+    const visible = [...document.querySelectorAll(".oshi-status > :not(.sr-only)")].map((el) => el.textContent ?? "").join(" ")
+    for (const phrase of phrases) expect(visible).not.toContain(phrase)
   })
 
   it("no link in the panel points at a creator URL", () => {
