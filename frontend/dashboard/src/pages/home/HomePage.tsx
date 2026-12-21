@@ -10,6 +10,8 @@ import { useHomeAllFeed } from "../../features/home-room/hooks/useHomeAllFeed"
 import { useSelectedCreator } from "../../features/oshi/hooks/useSelectedCreator"
 import { useUpcomingStartRecovery } from "../../features/media-player/hooks/useUpcomingStartRecovery"
 import { useWatchedDuringLive } from "../../features/media-player/hooks/useWatchedDuringLive"
+import { useEmbedFailure } from "../../features/media-player/hooks/useEmbedFailure"
+import { EmbedFallback } from "../../features/media-player/components/EmbedFallback"
 import { useLiveStreams } from "../../shared/api/hooks/useLiveStreams"
 import { isNotYetWatchableFormat } from "../../shared/newContent/newContentTracking"
 import { selectLiveEmbedVideo } from "../../features/media-player/utils/liveEmbed"
@@ -47,15 +49,19 @@ export function LiveEmbedPlayer({ videoId, title, autoplay, isLive }: { videoId:
   }, [streams, videoId])
   useUpcomingStartRecovery(iframeRef, videoId, scheduledStartMs, { autoplay })
   const params = `${autoplay ? "autoplay=1&mute=1" : "autoplay=0"}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`
+  const embedFailed = useEmbedFailure(iframeRef, videoId)
   return (
-    <iframe
-      key={videoId}
-      ref={iframeRef}
-      src={`https://www.youtube.com/embed/${videoId}?${params}`}
-      title={title}
-      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-      allowFullScreen
-    />
+    <>
+      <iframe
+        key={videoId}
+        ref={iframeRef}
+        src={`https://www.youtube.com/embed/${videoId}?${params}`}
+        title={title}
+        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+        allowFullScreen
+      />
+      {embedFailed && <EmbedFallback videoId={videoId} />}
+    </>
   )
 }
 

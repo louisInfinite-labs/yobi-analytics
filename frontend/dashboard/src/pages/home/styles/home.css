@@ -297,6 +297,38 @@
   border: 0;
 }
 
+/* Shown over the player box when the YouTube embed cannot be shown (see EmbedFallback): a message and a link to the video on YouTube. */
+.oshi-player-frame__ratio > .oshi-player-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 16px;
+  text-align: center;
+  background: #000;
+  color: #fff;
+}
+
+.oshi-player-fallback__message {
+  margin: 0;
+  font-size: 14px;
+}
+
+.oshi-player-fallback__link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 20px;
+  border-radius: 8px;
+  background: #fff;
+  color: #000;
+  font-weight: 600;
+  text-decoration: none;
+}
+
 /* ============ Oshi Status ============ */
 
 .oshi-status {
