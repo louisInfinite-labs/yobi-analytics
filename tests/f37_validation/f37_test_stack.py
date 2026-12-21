@@ -421,12 +421,18 @@ def build(args, catalog: dict) -> dict:
     undated_before = {v.video_id for v in dynamodb_store.load_videos() if v.content_type == "live" and not v.actual_start_at}
     youtube.degrade_ids = dated | set(unavailable_ids)
     requested_before = len(youtube.requests)
-    degraded_day = (today + timedelta(days=1)).isoformat()
-    for shard in range(16):
-        flat_handler.lambda_handler({"shard": shard, "reportDate": degraded_day, "ownerToken": OWNER_TOKEN}, None)
-    asked = {i for r in youtube.requests[requested_before:] for i in r}
-    incomplete_ids = {i for i in asked & dated if youtube.degradation(i) == "incomplete"}
-    omitted_ids = {i for i in asked & dated if youtube.degradation(i) == "omitted"}
+    # Which cold videos a day observes depends on the date (a 15-day cycle), so the test must not depend on one calendar day: it observes the following days
+    # until the degraded answers have reached both an incomplete and an omitted dated livestream (at most one full cycle).
+    asked, incomplete_ids, omitted_ids = set(), set(), set()
+    for offset in range(1, 16):
+        degraded_day = (today + timedelta(days=offset)).isoformat()
+        for shard in range(16):
+            flat_handler.lambda_handler({"shard": shard, "reportDate": degraded_day, "ownerToken": OWNER_TOKEN}, None)
+        asked = {i for r in youtube.requests[requested_before:] for i in r}
+        incomplete_ids = {i for i in asked & dated if youtube.degradation(i) == "incomplete"}
+        omitted_ids = {i for i in asked & dated if youtube.degradation(i) == "omitted"}
+        if incomplete_ids and omitted_ids:
+            break
     youtube.degrade_ids = set()
     assert incomplete_ids and omitted_ids, f"the degraded observation reached no incomplete ({len(incomplete_ids)}) or omitted ({len(omitted_ids)}) livestream: it would prove nothing"
     after_rows = {v.video_id: v for v in dynamodb_store.load_videos()}
