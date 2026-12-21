@@ -7,6 +7,8 @@ export type Locale = "zh-TW" | "en" | "ja"
 
 export type TranslationKey =
   | "common.cancel"
+  | "player.embedUnavailable"
+  | "player.openOnYouTube"
   | "oshiSwitch.confirmMessage"
   | "oshiSwitch.confirmAction"
   | "oshiSwitch.dontAskAgain"
@@ -333,6 +335,8 @@ export type TranslationKey =
 const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
   "zh-TW": {
     "common.cancel": "取消",
+    "player.embedUnavailable": "影片無法在此顯示。",
+    "player.openOnYouTube": "在 YouTube 開啟",
     "oshiSwitch.confirmMessage": "要將畫面切換到「{{creatorName}}」嗎？",
     "oshiSwitch.confirmAction": "切換",
     "oshiSwitch.dontAskAgain": "以後不再提示",
@@ -659,6 +663,8 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
   },
   en: {
     "common.cancel": "Cancel",
+    "player.embedUnavailable": "This video can't be shown here.",
+    "player.openOnYouTube": "Open on YouTube",
     "oshiSwitch.confirmMessage": 'Switch the screen to "{{creatorName}}"?',
     "oshiSwitch.confirmAction": "Switch",
     "oshiSwitch.dontAskAgain": "Don't ask again",
@@ -984,6 +990,8 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
   },
   ja: {
     "common.cancel": "キャンセル",
+    "player.embedUnavailable": "この動画はここでは表示できません。",
+    "player.openOnYouTube": "YouTube で開く",
     "oshiSwitch.confirmMessage": "画面を「{{creatorName}}」に切り替えますか？",
     "oshiSwitch.confirmAction": "切り替える",
     "oshiSwitch.dontAskAgain": "今後この確認を表示しない",
