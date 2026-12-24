@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { MemoryDateControls } from "./MemoryDatePicker"
 import type { Locale } from "../../../shared/i18n/translations"
@@ -53,6 +54,58 @@ describe("MemoryDateControls on touch devices", () => {
     const { container } = render(<MemoryDateControls monthDay={{ month: 12, day: 22 }} onChange={vi.fn()} locale="en" />)
     expect(container.querySelector('input[type="date"]')).toBeNull()
     expect(screen.getByRole("button", { name: "Choose date: Dec 22" }).getAttribute("aria-haspopup")).toBe("dialog")
+  })
+})
+
+describe("typing a year in the calendar popup", () => {
+  async function openCalendar() {
+    coarsePointer(false)
+    const onChange = vi.fn()
+    const user = userEvent.setup()
+    render(<MemoryDateControls monthDay={{ month: 12, day: 22 }} onChange={onChange} locale="en" />)
+    await user.click(screen.getByRole("button", { name: /^Choose date/ }))
+    const year = screen.getByRole("spinbutton", { name: "Year" }) as HTMLInputElement
+    return { user, onChange, year, grid: () => screen.getByRole("grid").querySelector("caption")!.textContent }
+  }
+
+  it("keeps each partial keystroke and moves the grid once four digits are in", async () => {
+    const { user, onChange, year, grid } = await openCalendar()
+    const startYear = year.value
+    await user.clear(year)
+    expect(year.value).toBe("")
+    for (const [digit, shown] of [["2", "2"], ["0", "20"], ["1", "201"]]) {
+      await user.type(year, digit)
+      expect(year.value).toBe(shown)
+      expect(grid()).toBe(`December ${startYear}`)
+    }
+    await user.type(year, "9")
+    expect(year.value).toBe("2019")
+    expect(grid()).toBe("December 2019")
+    expect(document.activeElement).toBe(year)
+    expect(onChange, "the year alone selects nothing").not.toHaveBeenCalled()
+  })
+
+  it("replaces a selected year and supports Backspace", async () => {
+    const { user, year, grid } = await openCalendar()
+    await user.tripleClick(year)
+    await user.keyboard("2019")
+    expect(grid()).toBe("December 2019")
+    await user.type(year, "{Backspace}")
+    expect(year.value).toBe("201")
+    await user.type(year, "8")
+    expect(grid()).toBe("December 2018")
+  })
+
+  it.each([["incomplete", "20"], ["before the range", "1800"], ["after the range", "2500"]])("restores the viewed year after %s input on blur or Enter", async (_name, typed) => {
+    const { user, year, grid } = await openCalendar()
+    const startYear = year.value
+    for (const leave of [() => user.keyboard("{Enter}"), () => user.tab()]) {
+      await user.clear(year)
+      await user.type(year, typed)
+      await leave()
+      expect(year.value).toBe(startYear)
+      expect(grid()).toBe(`December ${startYear}`)
+    }
   })
 })
 

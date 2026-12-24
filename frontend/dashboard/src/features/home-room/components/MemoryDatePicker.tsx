@@ -60,6 +60,8 @@ function CalendarPopup({ monthDay, browsingYear, locale, onPick, onClose, anchor
   const startYear = calendarYearFor(monthDay, browsingYear)
   const [view, setView] = useState({ year: startYear, month: monthDay.month })
   const [focusDay, setFocusDay] = useState(monthDay.day)
+  // What is being typed in the year field (null when it shows the viewed year). Partial input must survive: only a whole, in-range year moves the view.
+  const [yearDraft, setYearDraft] = useState<string | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const names = useMemo(() => calendarNames(locale), [locale])
   const titleId = useId()
@@ -178,10 +180,23 @@ function CalendarPopup({ monthDay, browsingYear, locale, onPick, onClose, anchor
           min={MIN_YEAR}
           max={MAX_YEAR}
           aria-label={t(locale, "memories.yearAria")}
-          value={view.year}
+          value={yearDraft ?? view.year}
           onChange={(event) => {
-            const year = Number(event.target.value)
-            if (Number.isInteger(year) && year >= MIN_YEAR && year <= MAX_YEAR) { moveFocus.current = false; setView({ year, month: view.month }) }
+            const typed = event.target.value
+            setYearDraft(typed)
+            const year = Number(typed)
+            if (/^\d{4}$/.test(typed) && year >= MIN_YEAR && year <= MAX_YEAR) {
+              moveFocus.current = false
+              setView({ year, month: view.month })
+            }
+          }}
+          // Leaving or confirming drops incomplete or out-of-range text, so the field shows the year the grid shows again.
+          onBlur={() => setYearDraft(null)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault()
+              setYearDraft(null)
+            }
           }}
         />
         <button type="button" className="oshi-memories__calendar-nav" aria-label={t(locale, "memories.nextMonthAria")} onClick={() => { moveFocus.current = false; go(view.year, view.month + 1) }}>

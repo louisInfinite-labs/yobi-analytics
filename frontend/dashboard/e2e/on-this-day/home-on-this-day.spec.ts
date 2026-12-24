@@ -408,6 +408,27 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     expectIsolated(rec)
   })
 
+  test("the calendar's year field takes ordinary typing", async ({ page }) => {
+    const rec = await openHome(page)
+    await toggle(page).click()
+    await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
+    test.skip((await nativeDate(page).count()) > 0, "touch projects use the browser's own date selector")
+    await page.locator("button.oshi-memories__date-button").click()
+    const year = page.getByRole("spinbutton", { name: "Year" })
+    const grid = page.locator(".oshi-memories__calendar caption")
+    await year.press("Control+a")
+    await year.pressSequentially("2019")
+    await expect(year).toHaveValue("2019")
+    await expect(grid).toContainText("2019")
+    await year.press("Backspace")
+    await expect(year).toHaveValue("201")
+    await year.press("Tab") // incomplete: the field returns to the year the grid shows
+    await expect(year).toHaveValue("2019")
+    await year.press("ArrowUp")
+    await expect(grid).toContainText("2020")
+    expectIsolated(rec)
+  })
+
   test("opening On this day does not narrow the Topic Tags", async ({ page }) => {
     const rec = await openHome(page)
     await expect(tag(page, "MV")).toBeVisible()
