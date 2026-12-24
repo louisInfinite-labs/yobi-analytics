@@ -93,6 +93,27 @@ async function shot(page: Page, name: string) {
   await page.screenshot({ path: test.info().outputPath(`${name}-${test.info().project.name}.png`), fullPage: false })
 }
 
+const nativeDate = (page: Page) => page.locator("input.oshi-memories__date-native")
+
+/** Picks a month/day through the one date control: the native date input on touch projects, the calendar popup otherwise. The year (default 2024, a
+ * leap year) only helps browsing. Selectors are class based so every app language works. */
+async function pickDate(page: Page, month: number, day: number, year = 2024) {
+  if (await nativeDate(page).count()) return nativeDate(page).fill(`${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`)
+  await page.locator("button.oshi-memories__date-button").click()
+  const calendar = page.locator(".oshi-memories__calendar")
+  await calendar.locator("select").selectOption(String(month))
+  await calendar.locator('input[type="number"]').fill(String(year))
+  await calendar.locator(`button[data-day="${day}"]`).click()
+}
+
+/** The month and day the date control currently shows, as "M/D". */
+async function expectDate(page: Page, month: number, day: number) {
+  if (await nativeDate(page).count()) return expect(nativeDate(page)).toHaveValue(new RegExp(`-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}$`))
+  const button = page.locator("button.oshi-memories__date-button")
+  await expect(button).toHaveAttribute("data-month", String(month))
+  await expect(button).toHaveAttribute("data-day", String(day))
+}
+
 test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
   test("the Home shelf and layout are intact until On this day is opened", async ({ page }) => {
     const rec = await openHome(page)
@@ -121,15 +142,13 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     const sameSkin = (control: Awaited<ReturnType<typeof skin>>, fontFamily: string) =>
       // Same size, radius and border as the shelf's own dropdown; only the width varies (a day number needs less room than a label).
       expect({ ...control, height: undefined }).toEqual({ ...reference, fontFamily, height: undefined })
-    // New selects are native <select>s like the existing ones: identical in every respect, font included.
-    for (const selector of ['select[aria-label="Month"]', 'select[aria-label="Day"]']) sameSkin(await skin(selector), reference.fontFamily)
     // New buttons are native <button>s: they inherit the page typography (the app font) rather than the browser default the native selects keep.
-    for (const selector of ['button[aria-label="Previous day"]', 'button[aria-label="Next day"]']) sameSkin(await skin(selector), pageFont)
+    for (const selector of ['button[aria-label="Previous day"]', ".oshi-memories__date-face", 'button[aria-label="Next day"]']) sameSkin(await skin(selector), pageFont)
     const toggleSkin = await skin("button.oshi-videos__memories-toggle")
     expect(toggleSkin.fontFamily).toBe(pageFont)
     expect(toggleSkin.fontSize).toBe(reference.fontSize)
     expect(toggleSkin.borderRadius).toBe(reference.borderRadius)
-    for (const selector of ["button.oshi-videos__memories-toggle", 'select[aria-label="Month"]']) {
+    for (const selector of ["button.oshi-videos__memories-toggle", ".oshi-memories__date-face"]) {
       const classes = await page.locator(selector).first().getAttribute("class")
       expect(classes).toContain("oshi-videos__sort") // the existing control class is what gives them their look
     }
@@ -180,20 +199,16 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "11", day: "26" })
     await expect(page.locator(".oshi-video-card__title", { hasText: "Next-day stream" })).toBeVisible()
 
-    await page.getByLabel("Month", { exact: true }).selectOption("2")
-    await page.getByLabel("Day", { exact: true }).selectOption("29") // February offers the 29th
+    await pickDate(page, 2, 29, 2024) // the 29th exists in a leap year of the calendar
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "2", day: "29" })
     await expect.poll(() => yearLabels(page)).toEqual(["2024", "2020"]) // only leap years have results
     await shot(page, "04-leap-day")
 
-    await page.getByLabel("Month", { exact: true }).selectOption("1")
-    await page.getByLabel("Day", { exact: true }).selectOption("31")
-    await page.getByLabel("Month", { exact: true }).selectOption("2") // 31 does not exist in February: the day is clamped, never invalid
-    await expect(page.getByLabel("Day", { exact: true })).toHaveValue("29")
-    await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "2", day: "29" })
+    await pickDate(page, 1, 31)
+    await page.getByRole("button", { name: "Next day" }).click() // Jan 31 -> Feb 1: stepping never produces an invalid date
+    await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "2", day: "1" })
 
-    await page.getByLabel("Month", { exact: true }).selectOption("12")
-    await page.getByLabel("Day", { exact: true }).selectOption("31")
+    await pickDate(page, 12, 31)
     await expect.poll(() => yearLabels(page)).toEqual(["2025"])
     await page.getByRole("button", { name: "Next day" }).click() // Dec 31 -> Jan 1 wraps the year boundary
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "1", day: "1" })
@@ -239,28 +254,24 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
 
     // loading: a slow answer shows the busy placeholder, then the real cards
-    await page.getByLabel("Month", { exact: true }).selectOption(String(SPECIAL_DAYS.slow.month))
-    await page.getByLabel("Day", { exact: true }).selectOption(String(SPECIAL_DAYS.slow.day))
+    await pickDate(page, SPECIAL_DAYS.slow.month, SPECIAL_DAYS.slow.day)
     await expect(page.locator('.oshi-empty-state[aria-busy="true"]')).toBeVisible()
     await shot(page, "06-loading")
     await expect(page.locator('.oshi-empty-state[aria-busy="true"]')).toHaveCount(0, { timeout: 10_000 })
 
     // empty: a valid date with nothing on it says so and still says what the catalog covers (never presented as an error)
-    await page.getByLabel("Month", { exact: true }).selectOption(String(SPECIAL_DAYS.empty.month))
-    await page.getByLabel("Day", { exact: true }).selectOption(String(SPECIAL_DAYS.empty.day))
+    await pickDate(page, SPECIAL_DAYS.empty.month, SPECIAL_DAYS.empty.day)
     await expect(page.locator(".oshi-memories__empty")).toContainText(EMPTY_TEXT)
     await expect(page.locator(".oshi-memories__empty")).toContainText("Catalog covers from 2019-07-18")
     await expect(page.locator('[role="alert"]')).toHaveCount(0)
     await shot(page, "07-empty")
 
     // truncated: the backend cut the list at its cap and the view says so
-    await page.getByLabel("Month", { exact: true }).selectOption(String(SPECIAL_DAYS.truncated.month))
-    await page.getByLabel("Day", { exact: true }).selectOption(String(SPECIAL_DAYS.truncated.day))
+    await pickDate(page, SPECIAL_DAYS.truncated.month, SPECIAL_DAYS.truncated.day)
     await expect(page.locator(".oshi-memories__note")).toContainText("Showing the newest 500 results")
 
     // error: a failed request is the shelf's own error state, never the empty text
-    await page.getByLabel("Month", { exact: true }).selectOption(String(SPECIAL_DAYS.error.month))
-    await page.getByLabel("Day", { exact: true }).selectOption(String(SPECIAL_DAYS.error.day))
+    await pickDate(page, SPECIAL_DAYS.error.month, SPECIAL_DAYS.error.day)
     await expect(page.locator('[role="alert"]')).toBeVisible()
     await expect(page.locator(".oshi-memories__empty")).toHaveCount(0)
     await expect(page.getByText(EMPTY_TEXT)).toHaveCount(0)
@@ -293,9 +304,7 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
       const rec = await openHome(page, CREATOR_ID, { locale })
       await page.getByRole("button", { name: openLabel }).click()
       await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
-      const selects = page.locator("select.oshi-videos__memories-select")
-      await selects.nth(0).selectOption(String(SPECIAL_DAYS.empty.month))
-      await selects.nth(1).selectOption(String(SPECIAL_DAYS.empty.day))
+      await pickDate(page, SPECIAL_DAYS.empty.month, SPECIAL_DAYS.empty.day)
       await expect(page.locator(".oshi-memories__empty .oshi-memories__note-line")).toHaveCount(2)
       await shot(page, `07b-empty-note-${locale}`)
       expect(await cutOff()).toEqual([])
@@ -325,10 +334,15 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
 
     const viewport = page.viewportSize()!
-    const labels = [OPEN_LABEL, "Previous day", "Month", "Day", "Next day"]
+    const controls = [
+      [OPEN_LABEL, page.getByLabel(OPEN_LABEL, { exact: true })],
+      ["Previous day", page.getByLabel("Previous day", { exact: true })],
+      ["Choose date", page.locator(".oshi-memories__date")],
+      ["Next day", page.getByLabel("Next day", { exact: true })],
+    ] as const
     const boxes = []
-    for (const label of labels) {
-      const box = await page.getByLabel(label, { exact: true }).first().boundingBox()
+    for (const [label, control] of controls) {
+      const box = await control.first().boundingBox()
       expect(box, `${label} is laid out`).not.toBeNull()
       expect(box!.x, `${label} starts inside the viewport`).toBeGreaterThanOrEqual(-1)
       expect(box!.x + box!.width, `${label} ends inside the viewport`).toBeLessThanOrEqual(viewport.width + 1)
@@ -402,12 +416,9 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     await toggle(page).click()
     await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
     expect(await width(), `closed ${closed}px`).toBeGreaterThanOrEqual(closed - 1)
-    // The two number dropdowns still show their two digits in full, and the toggle keeps its name.
-    for (const label of ["Month", "Day"]) {
-      const select = page.getByLabel(label, { exact: true })
-      await select.selectOption(label === "Month" ? "12" : "28")
-      expect(await select.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), `${label} is not clipped`).toBe(true)
-    }
+    // The date button still shows its widest date in full, and the toggle keeps its name.
+    await pickDate(page, 12, 28)
+    expect(await page.locator(".oshi-memories__date-text").evaluate((node) => node.scrollWidth <= node.clientWidth + 1), "the date is not clipped").toBe(true)
     await expect(toggle(page)).toHaveAttribute("title", OPEN_DESCRIPTION)
     await shot(page, "13-tag-row")
     expectIsolated(rec)
@@ -420,8 +431,7 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     const before = rec.onThisDay.length
     const next = page.getByRole("button", { name: "Next day" })
     for (let i = 0; i < 20; i++) await next.click()
-    await expect(page.getByLabel("Day", { exact: true })).toHaveValue("15") // 11/25 + 20 days
-    await expect(page.getByLabel("Month", { exact: true })).toHaveValue("12")
+    await expectDate(page, 12, 15) // 11/25 + 20 days
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "12", day: "15" })
     await expect(page.locator(".oshi-memories__empty")).toBeVisible()
     expect(rec.onThisDay.length - before, "far fewer requests than presses").toBeLessThan(15)
@@ -432,18 +442,18 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     const rec = await openHome(page, CREATOR_ID, { clock: new Date("2026-11-25T14:59:50Z") }) // 23:59:50 in Tokyo
     await toggle(page).click()
     await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
-    await expect(page.getByLabel("Day", { exact: true })).toHaveValue("25")
+    await expectDate(page, 11, 25)
     await page.clock.fastForward(20_000)
-    await expect(page.getByLabel("Day", { exact: true })).toHaveValue("26")
+    await expectDate(page, 11, 26)
     await expect.poll(() => lastQuery(rec)).toMatchObject({ month: "11", day: "26" })
     await expect(page.locator(".oshi-video-card__title", { hasText: "Next-day stream" })).toBeVisible()
     expectIsolated(rec)
   })
 
   for (const words of [
-    { locale: "en", visible: "On this day", description: "Show videos from this date in earlier years", prev: "Previous day", month: "Month", day: "Day", next: "Next day" },
-    { locale: "zh-TW", visible: "歷年今日", description: "顯示往年同一天的影片", prev: "前一天", month: "月份", day: "日期", next: "後一天" },
-    { locale: "ja", visible: "過去の今日", description: "過去の年の同じ日の動画を表示", prev: "前の日", month: "月", day: "日", next: "次の日" },
+    { locale: "en", visible: "On this day", description: "Show videos from this date in earlier years", prev: "Previous day", pick: "Choose date", next: "Next day" },
+    { locale: "zh-TW", visible: "歷年今日", description: "顯示往年同一天的影片", prev: "前一天", pick: "選擇日期", next: "後一天" },
+    { locale: "ja", visible: "過去の今日", description: "過去の年の同じ日の動画を表示", prev: "前の日", pick: "日付を選択", next: "次の日" },
   ]) {
     test(`keyboard alone opens, steps, picks and closes the view, and every control is named (${words.locale})`, async ({ page }) => {
       const rec = await openHome(page, CREATOR_ID, { locale: words.locale })
@@ -472,24 +482,39 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
       await expect(button).toHaveAccessibleName(name) // still named once it is icon only
       expect(await button.locator("svg").isVisible()).toBe(true)
 
-      const controls = [words.prev, words.month, words.day, words.next].map((label) => page.getByLabel(label, { exact: true }))
-      for (const [index, control] of controls.entries()) {
-        await page.keyboard.press("Tab")
-        await expectKeyboardFocus(control)
-        await expect(control).toHaveAccessibleName([words.prev, words.month, words.day, words.next][index])
-      }
-      const [previous, month, day, next] = controls
+      const previous = page.getByLabel(words.prev, { exact: true })
+      const next = page.getByLabel(words.next, { exact: true })
+      const date = page.getByLabel(new RegExp(`^${words.pick}: `))
+      await page.keyboard.press("Tab")
+      await expectKeyboardFocus(previous)
       for (const icon of [previous, next]) expect(await icon.locator("svg").getAttribute("aria-hidden")).toBe("true")
+      await page.keyboard.press("Tab")
+      if (await nativeDate(page).count()) {
+        // Touch projects: the browser's own date input takes focus (its ring is drawn on the face behind it) and Tab walks its own fields.
+        await expect(date).toBeFocused()
+        expect(await page.locator(".oshi-memories__date-face").evaluate((node) => getComputedStyle(node).outlineStyle)).toBe("solid")
+      } else {
+        await expectKeyboardFocus(date)
+        await page.keyboard.press("Enter") // open the calendar: focus lands on the selected day
+        await expect(page.locator('.oshi-memories__calendar button[data-day="25"]')).toBeFocused()
+        await page.keyboard.press("ArrowRight")
+        await page.keyboard.press("Escape") // cancel: nothing changes and focus returns to the button
+        await expect(date).toBeFocused()
+        await expectDate(page, 11, 25)
+        await page.keyboard.press("Enter")
+        await page.keyboard.press("ArrowRight")
+        await page.keyboard.press("Enter") // pick the next day from the grid
+        await expectDate(page, 11, 26)
+        await previous.focus()
+        await page.keyboard.press("Space")
+        await expectDate(page, 11, 25)
+      }
+      await next.focus()
       await page.keyboard.press("Enter") // next day
-      await expect(day).toHaveValue("26")
+      await expectDate(page, 11, 26)
       await previous.focus()
       await page.keyboard.press("Space")
-      await expect(day).toHaveValue("25")
-      await month.focus()
-      await page.keyboard.press("ArrowUp")
-      await expect(month).toHaveValue("10")
-      await page.keyboard.press("ArrowDown")
-      await expect(month).toHaveValue("11")
+      await expectDate(page, 11, 25)
       await expect(page.locator(".oshi-memories__card").first()).toBeVisible()
 
       // Onwards by Tab to a memory card, which opens like any shelf card.

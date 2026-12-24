@@ -1,62 +1,8 @@
 import type { ReactNode } from "react"
-import { ChevronLeft, ChevronRight } from "lucide-react"
 import { OshiErrorState } from "./OshiErrorState"
 import type { RecentVideo } from "../../../shared/media/model/recentVideo"
 import { t, type Locale } from "../../../shared/i18n/translations"
 import type { MemoryVideo, OnThisDayResult } from "../data/onThisDay"
-import { clampMonthDay, daysInMonth, shiftMonthDay, type MonthDay } from "../model/onThisDay"
-
-const MONTHS = Array.from({ length: 12 }, (_, index) => index + 1)
-
-/** The previous-day / month / day / next-day controls of the On-this-day view. They reuse the Video List's own dropdown skin; February offers the 29th
- * (it has results in leap years only) and changing the month keeps the day inside it. */
-export function MemoryDateControls({ monthDay, onChange, locale }: { monthDay: MonthDay; onChange: (next: MonthDay) => void; locale: Locale }) {
-  const days = Array.from({ length: daysInMonth(monthDay.month) }, (_, index) => index + 1)
-  return (
-    <>
-      <button
-        type="button"
-        className="oshi-videos__sort oshi-videos__memories-step"
-        aria-label={t(locale, "memories.prevDayAria")}
-        onClick={() => onChange(shiftMonthDay(monthDay, -1))}
-      >
-        <ChevronLeft size={12} aria-hidden="true" />
-      </button>
-      <select
-        className="oshi-videos__sort oshi-videos__memories-select"
-        value={monthDay.month}
-        aria-label={t(locale, "memories.monthAria")}
-        onChange={(event) => onChange(clampMonthDay({ month: Number(event.target.value), day: monthDay.day }))}
-      >
-        {MONTHS.map((month) => (
-          <option key={month} value={month}>
-            {month}
-          </option>
-        ))}
-      </select>
-      <select
-        className="oshi-videos__sort oshi-videos__memories-select"
-        value={monthDay.day}
-        aria-label={t(locale, "memories.dayAria")}
-        onChange={(event) => onChange({ month: monthDay.month, day: Number(event.target.value) })}
-      >
-        {days.map((day) => (
-          <option key={day} value={day}>
-            {day}
-          </option>
-        ))}
-      </select>
-      <button
-        type="button"
-        className="oshi-videos__sort oshi-videos__memories-step"
-        aria-label={t(locale, "memories.nextDayAria")}
-        onClick={() => onChange(shiftMonthDay(monthDay, 1))}
-      >
-        <ChevronRight size={12} aria-hidden="true" />
-      </button>
-    </>
-  )
-}
 
 /** A memory as the Video List's own card shape (the card opens it with the shelf's own selection path). */
 function toCardVideo(video: MemoryVideo): RecentVideo {

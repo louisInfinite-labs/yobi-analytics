@@ -78,3 +78,52 @@ export function buildOnThisDayFilters(selection: VideoSectionSelection, contentT
 export function onThisDayQueryKey(creatorId: string, monthDay: MonthDay, filters: OnThisDayFilters, currentYear?: number): string {
   return JSON.stringify([creatorId, monthDay.month, monthDay.day, filters.topic, filters.contentType, filters.excludeShorts, currentYear ?? null])
 }
+
+/** Gregorian leap-year rule (the only years in which February 29 exists as a real calendar date). */
+export function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+}
+
+/** The year a calendar shows for a month/day: the year the user is browsing, except that February 29 needs a leap year (the latest one at or before it). */
+export function calendarYearFor({ month, day }: MonthDay, browsingYear: number): number {
+  if (month !== 2 || day !== 29) return browsingYear
+  let year = browsingYear
+  while (!isLeapYear(year)) year -= 1
+  return year
+}
+
+/** Days in a month of a real year (February is 28 or 29 depending on the year), unlike {@link daysInMonth}, which always offers the leap day. */
+export function daysInMonthOfYear(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+const pad2 = (value: number) => String(value).padStart(2, "0")
+
+/** The `YYYY-MM-DD` value of a native date input for this month/day; the year only makes the value a real date and never reaches the query. */
+export function toDateInputValue(monthDay: MonthDay, browsingYear: number): string {
+  return `${String(calendarYearFor(monthDay, browsingYear)).padStart(4, "0")}-${pad2(monthDay.month)}-${pad2(monthDay.day)}`
+}
+
+/** Reads a native date input value; an empty or malformed value (the picker was cleared) is not a selection, so it returns null. The year is returned
+ * so the picker can stay on the year the user browsed to, but callers must select by month and day only. */
+export function parseDateInputValue(value: string): (TokyoDate) | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) return null
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])]
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonthOfYear(year, month)) return null
+  return { year, month, day }
+}
+
+/** The weeks of a month as rows of seven (Sunday first): a day number, or null for the blank cells before the 1st and after the last day. */
+export function monthGrid(year: number, month: number): Array<Array<number | null>> {
+  const lead = new Date(Date.UTC(year, month - 1, 1)).getUTCDay()
+  const cells: Array<number | null> = [...Array.from({ length: lead }, () => null), ...Array.from({ length: daysInMonthOfYear(year, month) }, (_, index) => index + 1)]
+  while (cells.length % 7 !== 0) cells.push(null)
+  return Array.from({ length: cells.length / 7 }, (_, row) => cells.slice(row * 7, row * 7 + 7))
+}
+
+/** The short date the picker button shows ("Dec 22" in English, "12月22日" in Chinese and Japanese, whose own number formats would give "12/22"). */
+export function formatMonthDayLabel({ month, day }: MonthDay, locale: string): string {
+  if (locale !== "en") return `${month}月${day}日`
+  return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(CALENDAR_YEAR, month - 1, day)))
+}

@@ -50,7 +50,7 @@ for (const locale of ["en", "zh-TW", "ja"] as Loc[]) {
     await page.getByRole("button", { name: TOGGLE[locale] }).click()
     await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
     await page.mouse.click(2, 2)
-    const open = await snapshot(page, { toggle: "button.oshi-videos__memories-toggle", prev: "button.oshi-videos__memories-step >> nth=0", next: "button.oshi-videos__memories-step >> nth=1", month: "select.oshi-videos__memories-select >> nth=0", day: "select.oshi-videos__memories-select >> nth=1", contentType: 'select[aria-label="Content type"]', tag: ".oshi-videos__tags button", card: ".oshi-memories__card", note: ".oshi-memories__note" })
+    const open = await snapshot(page, { toggle: "button.oshi-videos__memories-toggle", prev: "button.oshi-videos__memories-step >> nth=0", next: "button.oshi-videos__memories-step >> nth=1", date: ".oshi-memories__date", contentType: 'select[aria-label="Content type"]', tag: ".oshi-videos__tags button", card: ".oshi-memories__card", note: ".oshi-memories__note" })
     const openShot = createHash("sha256").update(await controls.screenshot({ animations: "disabled" })).digest("hex")
     const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)
     const line = JSON.stringify({ project: test.info().project.name, locale, closed, closedShot, open, openShot, pageOverflow })
