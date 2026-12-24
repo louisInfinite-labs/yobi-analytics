@@ -140,7 +140,7 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     const reference = await skin('select[aria-label="Content type"]') // an existing shelf control, never touched by F37
     const pageFont = await page.evaluate(() => getComputedStyle(document.body).fontFamily)
     const sameSkin = (control: Awaited<ReturnType<typeof skin>>, fontFamily: string) =>
-      // Same size, radius and border as the shelf's own dropdown; only the width varies (a day number needs less room than a label).
+      // Same size, radius and border as the shelf's content-type select; only the width varies.
       expect({ ...control, height: undefined }).toEqual({ ...reference, fontFamily, height: undefined })
     // New buttons are native <button>s: they inherit the page typography (the app font) rather than the browser default the native selects keep.
     for (const selector of ['button[aria-label="Previous day"]', ".oshi-memories__date-face", 'button[aria-label="Next day"]']) sameSkin(await skin(selector), pageFont)
@@ -183,7 +183,7 @@ test.describe("On this day (synthetic fixtures, desktop and phone)", () => {
     expectIsolated(rec)
   })
 
-  test("previous / next day, month and day selectors, 29 February, month clamp and the year wrap", async ({ page }) => {
+  test("previous / next day, date selection, 29 February, month ends and the year wrap", async ({ page }) => {
     const rec = await openHome(page)
     await toggle(page).click()
     await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
