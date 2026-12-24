@@ -15,10 +15,10 @@ const LARGE = "hoshimachi_suisei"
 
 type Loc = "en" | "zh-TW" | "ja"
 const LOCALES: Loc[] = ["en", "zh-TW", "ja"]
-const TEXT: Record<Loc, { toggle: string; prev: string; next: string; month: string; day: string; empty: string; unavailable: string; streamed: string; published: string; truncated: (n: number) => string }> = {
-  en: { toggle: "On this day: Show videos from this date in earlier years", prev: "Previous day", next: "Next day", month: "Month", day: "Day", empty: "No matching videos on this date in earlier years", unavailable: "Historical data is not available for this creator yet", streamed: "Streamed", published: "Published", truncated: (n) => `Showing the newest ${n} results` },
-  "zh-TW": { toggle: "歷年今日: 顯示往年同一天的影片", prev: "前一天", next: "後一天", month: "月份", day: "日期", empty: "往年的這一天沒有符合的影片", unavailable: "此創作者尚無可用的歷史資料", streamed: "開播", published: "發布", truncated: (n) => `僅顯示最新的 ${n} 筆` },
-  ja: { toggle: "過去の今日: 過去の年の同じ日の動画を表示", prev: "前の日", next: "次の日", month: "月", day: "日", empty: "過去の年の同じ日に該当する動画はありません", unavailable: "このクリエイターの過去データはまだ利用できません", streamed: "配信開始", published: "公開", truncated: (n) => `新しい順に${n}件を表示中` },
+const TEXT: Record<Loc, { toggle: string; prev: string; next: string; pick: string; empty: string; unavailable: string; streamed: string; published: string; truncated: (n: number) => string }> = {
+  en: { toggle: "On this day: Show videos from this date in earlier years", prev: "Previous day", next: "Next day", pick: "Choose date", empty: "No matching videos on this date in earlier years", unavailable: "Historical data is not available for this creator yet", streamed: "Streamed", published: "Published", truncated: (n) => `Showing the newest ${n} results` },
+  "zh-TW": { toggle: "歷年今日: 顯示往年同一天的影片", prev: "前一天", next: "後一天", pick: "選擇日期", empty: "往年的這一天沒有符合的影片", unavailable: "此創作者尚無可用的歷史資料", streamed: "開播", published: "發布", truncated: (n) => `僅顯示最新的 ${n} 筆` },
+  ja: { toggle: "過去の今日: 過去の年の同じ日の動画を表示", prev: "前の日", next: "次の日", pick: "日付を選択", empty: "過去の年の同じ日に該当する動画はありません", unavailable: "このクリエイターの過去データはまだ利用できません", streamed: "配信開始", published: "公開", truncated: (n) => `新しい順に${n}件を表示中` },
 }
 
 const tokyoToday = () => {
@@ -78,6 +78,26 @@ const metric = (name: string, data: Record<string, unknown>) => {
   test.info().annotations.push({ type: "metric", description: line })
 }
 const shot = (page: Page, name: string) => page.screenshot({ path: test.info().outputPath(`${name}-${test.info().project.name}.png`) })
+
+/** The one date control: a native date input on touch projects, a button with a calendar popup otherwise. */
+const nativeDate = (page: Page) => page.locator("input.oshi-memories__date-native")
+const dateButton = (page: Page) => page.locator("button.oshi-memories__date-button")
+
+/** Picks a month/day; the year (a leap year) only helps browsing and never reaches the query. */
+async function pickDate(page: Page, month: number, day: number) {
+  if (await nativeDate(page).count()) return nativeDate(page).fill(`2024-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`)
+  await dateButton(page).click()
+  const calendar = page.locator(".oshi-memories__calendar")
+  await calendar.locator("select").selectOption(String(month))
+  await calendar.locator('input[type="number"]').fill("2024")
+  await calendar.locator(`button[data-day="${day}"]`).click()
+}
+
+/** The selected date as "M/D", read from whichever control this project has. */
+async function shownDate(page: Page): Promise<string> {
+  if (await nativeDate(page).count()) return (await nativeDate(page).inputValue()).split("-").slice(1).map(Number).join("/")
+  return `${await dateButton(page).getAttribute("data-month")}/${await dateButton(page).getAttribute("data-day")}`
+}
 
 function expectIsolated(rec: Recorder) {
   expect(rec.nonGet, "the app never wrote to the API").toEqual([])
@@ -196,10 +216,15 @@ test.describe("F37 On this day against the real handler on fake AWS", () => {
       await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
       const viewport = page.viewportSize()!
       const t = TEXT[locale]
-      const controls = [t.toggle, t.prev, t.month, t.day, t.next]
+      const controls = [
+        [t.toggle, page.getByLabel(t.toggle, { exact: true })],
+        [t.prev, page.getByLabel(t.prev, { exact: true })],
+        [t.pick, page.locator(".oshi-memories__date-face")],
+        [t.next, page.getByLabel(t.next, { exact: true })],
+      ] as const
       const boxes: { label: string; x: number; y: number; width: number; height: number }[] = []
-      for (const label of controls) {
-        const handle = page.getByLabel(label, { exact: true }).first()
+      for (const [label, control] of controls) {
+        const handle = control.first()
         const box = await handle.boundingBox()
         expect(box, `${label} exists`).not.toBeNull()
         expect(box!.x, `${label} starts inside`).toBeGreaterThanOrEqual(-1)
@@ -214,6 +239,7 @@ test.describe("F37 On this day against the real handler on fake AWS", () => {
           expect(a.x < b.x + b.width - 1 && b.x < a.x + a.width - 1 && a.y < b.y + b.height - 1 && b.y < a.y + a.height - 1, `${a.label} overlaps ${b.label}`).toBe(false)
         }
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "no horizontal page overflow").toBe(true)
+      await expect(page.getByLabel(new RegExp(`^${t.pick}: `)), "the date control is named in this language").toHaveCount(1)
       const text = await page.locator("body").innerText()
       expect(text, "no raw translation keys or unreplaced placeholders").not.toMatch(/memories\.[a-zA-Z]|\{\{/)
       const kind = locale === "en" ? "Streamed" : t.streamed
@@ -230,13 +256,12 @@ test.describe("F37 On this day against the real handler on fake AWS", () => {
       await toggle(page, locale).click()
       await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
       // A valid date with no videos: the localized empty text, never an alert.
-      await page.getByLabel(TEXT[locale].month, { exact: true }).selectOption("5")
-      await page.getByLabel(TEXT[locale].day, { exact: true }).selectOption("5")
+      await pickDate(page, 5, 5)
       await expect(page.locator(".oshi-memories__empty")).toContainText(TEXT[locale].empty)
       await expect(page.locator('[role="alert"]')).toHaveCount(0)
       // A failing network: the shelf's own error state, never the empty text.
       await page.context().route("**/videos/on-this-day*", (route) => route.abort("connectionrefused"))
-      await page.getByLabel(TEXT[locale].day, { exact: true }).selectOption("6")
+      await pickDate(page, 5, 6)
       await expect(page.locator('[role="alert"]')).toBeVisible()
       await expect(page.getByText(TEXT[locale].empty)).toHaveCount(0)
       expect(await page.locator("body").innerText()).not.toMatch(/memories\.[a-zA-Z]|\{\{|undefined|\[object/)
@@ -273,29 +298,45 @@ test.describe("F37 On this day against the real handler on fake AWS", () => {
 
     // Tab order: the new controls are reachable, in visual order, with no trap.
     const names: string[] = []
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) { // the native date input has several tab stops of its own
       await page.keyboard.press("Tab")
       names.push(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.getAttribute("aria-label") ?? document.activeElement?.tagName ?? ""))
     }
     metric("tab-order", { names })
-    const order = ["Previous day", "Month", "Day", "Next day"].map((n) => names.indexOf(n))
-    expect(order.every((i) => i >= 0), `all four date controls are tabbable (${names.join(" > ")})`).toBe(true)
+    const order = ["Previous day", "Choose date", "Next day"].map((n) => names.findIndex((name) => name.startsWith(n)))
+    expect(order.every((i) => i >= 0), `all three date controls are tabbable (${names.join(" > ")})`).toBe(true)
     expect([...order].sort((a, b) => a - b), "in visual order").toEqual(order)
 
     // Buttons act from the keyboard and the date really changes.
-    const before = await page.getByLabel("Day", { exact: true }).inputValue()
+    const before = await shownDate(page)
     await page.getByLabel("Next day", { exact: true }).focus()
     await page.keyboard.press("Enter")
-    await expect.poll(() => page.getByLabel("Day", { exact: true }).inputValue()).not.toBe(before)
+    await expect.poll(() => shownDate(page)).not.toBe(before)
     await page.getByLabel("Previous day", { exact: true }).focus()
     await page.keyboard.press("Space")
-    await expect.poll(() => page.getByLabel("Day", { exact: true }).inputValue()).toBe(before)
+    await expect.poll(() => shownDate(page)).toBe(before)
 
-    // Native selects change from the keyboard.
-    await page.getByLabel("Month", { exact: true }).focus()
-    const month = await page.getByLabel("Month", { exact: true }).inputValue()
-    await page.keyboard.press(month === "12" ? "ArrowUp" : "ArrowDown") // the view opens on today's month, and December is the last option
-    await expect.poll(() => page.getByLabel("Month", { exact: true }).inputValue()).not.toBe(month)
+    // The date itself: from the keyboard through the calendar popup, or through the native input on touch projects.
+    if (await nativeDate(page).count()) {
+      await page.getByLabel("Previous day", { exact: true }).focus()
+      await page.keyboard.press("Tab")
+      await expect(nativeDate(page), "the native date input is reached by Tab").toBeFocused()
+      // Only the first (year) field of a date input takes arrow keys in this automated browser, a plain input included, so month and day cannot be
+      // typed here. A year change must leave the selection alone; a month/day change through the input must move it.
+      const value = await nativeDate(page).inputValue()
+      await page.keyboard.press("ArrowUp")
+      await expect.poll(() => nativeDate(page).inputValue(), "the keyboard edits the input").not.toBe(value)
+      expect(await shownDate(page), "the year alone never changes the date").toBe(before)
+      await pickDate(page, 5, 5)
+      await expect.poll(() => shownDate(page)).toBe("5/5")
+    } else {
+      await dateButton(page).focus()
+      await page.keyboard.press("Enter")
+      await expect(page.locator('.oshi-memories__calendar button[data-day][tabindex="0"]')).toBeFocused()
+      await page.keyboard.press("ArrowRight")
+      await page.keyboard.press("Enter")
+      await expect.poll(() => shownDate(page)).not.toBe(before)
+    }
 
     expectIsolated(rec)
   })
@@ -306,12 +347,15 @@ test.describe("F37 On this day against the real handler on fake AWS", () => {
     await expect(page.locator(".oshi-memories__year").first()).toBeVisible()
     // Focus indicator on each new control, compared with existing shelf controls reached the same way (keyboard => :focus-visible). An indicator is
     // any visible change between the unfocused and focused state: an outline, a box-shadow, or a border/background colour change.
-    const snapshot = (selector: string) => page.locator(selector).first().evaluate((el) => {
+    // On touch projects the focused element is the invisible native date input and the ring is drawn on the face behind it.
+    const native = (await nativeDate(page).count()) > 0
+    const drawn = (selector: string) => (selector === "input.oshi-memories__date-native" ? ".oshi-memories__date-face" : selector)
+    const snapshot = (selector: string) => page.locator(drawn(selector)).first().evaluate((el) => {
       const s = getComputedStyle(el)
       return { focused: document.activeElement === el, focusVisible: el.matches(":focus-visible"), outlineStyle: s.outlineStyle, outlineWidth: s.outlineWidth, outlineColor: s.outlineColor, outlineOffset: s.outlineOffset, boxShadow: s.boxShadow, borderColor: s.borderTopColor, background: s.backgroundColor, transform: s.transform }
     })
     const controls: [string, string][] = [
-      ["Previous day", 'button[aria-label="Previous day"]'], ["Month", 'select[aria-label="Month"]'], ["Day", 'select[aria-label="Day"]'], ["Next day", 'button[aria-label="Next day"]'],
+      ["Previous day", 'button[aria-label="Previous day"]'], ["Date", native ? "input.oshi-memories__date-native" : "button.oshi-memories__date-button"], ["Next day", 'button[aria-label="Next day"]'],
       ["(existing) Content type", 'select[aria-label="Content type"]'], ["(existing) On-this-day toggle", "button.oshi-videos__memories-toggle"],
     ]
     for (const [label, selector] of controls) {
@@ -328,7 +372,7 @@ test.describe("F37 On this day against the real handler on fake AWS", () => {
       expect(visible, `${label} shows a focus indicator when focused by keyboard`).toBe(true)
       expect(after.outlineStyle, `${label} draws a real outline`).toBe("solid")
       // The ring (width + offset = 4px) must not be cut off by a clipping ancestor.
-      const clipped = await page.locator(selector).first().evaluate((el) => {
+      const clipped = await page.locator(drawn(selector)).first().evaluate((el) => {
         const r = el.getBoundingClientRect()
         for (let n = el.parentElement; n && n !== document.documentElement; n = n.parentElement) {
           const o = getComputedStyle(n)

@@ -37,7 +37,10 @@ const RESULT: OnThisDayResult = {
 }
 
 const lastDate = () => memoriesMock.mock.calls.at(-1)![1]
-const selected = () => [(screen.getByRole("combobox", { name: "Month" }) as HTMLSelectElement).value, (screen.getByRole("combobox", { name: "Day" }) as HTMLSelectElement).value]
+const selected = () => {
+  const button = screen.getByRole("button", { name: /^Choose date/ })
+  return [button.getAttribute("data-month"), button.getAttribute("data-day")]
+}
 /** Runs the timers and lets the settled promises render. */
 const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)))
 const press = (name: string) => act(async () => void fireEvent.click(screen.getByRole("button", { name })))

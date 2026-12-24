@@ -1483,14 +1483,198 @@
    changes nothing in any other state: an outline takes no layout space, so geometry and the not-focused appearance are unchanged. */
 .oshi-videos__memories-toggle:focus-visible,
 .oshi-videos__memories-step:focus-visible,
-.oshi-videos__memories-select:focus-visible {
+.oshi-memories__date-button:focus-visible {
   outline: 2px solid var(--theme-primary);
   outline-offset: 2px;
 }
 
-/* Month and day are short numbers (language-neutral and narrow), so the controls fit beside the tags. */
-.oshi-videos__memories-select {
+/* The one date control: a button (desktop) or a transparent native date input over a button-looking face (touch). */
+.oshi-memories__date {
+  position: relative;
+
+  display: inline-flex;
+  flex: 0 1 auto;
+
   min-width: 0;
+}
+
+.oshi-memories__date-face {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+
+  min-width: 0;
+
+  white-space: nowrap;
+}
+
+.oshi-memories__date-text {
+  overflow: hidden;
+
+  text-overflow: ellipsis;
+}
+
+/* The native input fills the face and is invisible, so a tap opens the browser's own date selector. 16px stops iOS Safari zooming into it. */
+.oshi-memories__date-native {
+  position: absolute;
+  inset: 0;
+
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+
+  border: 0;
+
+  opacity: 0;
+
+  font-size: 16px;
+
+  cursor: pointer;
+
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.oshi-memories__date:has(.oshi-memories__date-native:focus-visible) .oshi-memories__date-face {
+  outline: 2px solid var(--theme-primary);
+  outline-offset: 2px;
+}
+
+.oshi-memories__calendar {
+  position: fixed;
+  z-index: 1000;
+  top: 0;
+  left: 0;
+
+  width: 248px;
+  max-width: calc(100vw - 16px);
+
+  padding: 8px;
+
+  border: 1px solid var(--oshi-border-strong);
+  border-radius: 8px;
+
+  background: var(--oshi-surface-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+
+  color: var(--oshi-text-1);
+}
+
+.oshi-memories__calendar-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+
+  margin-bottom: 6px;
+}
+
+.oshi-memories__calendar-nav,
+.oshi-memories__calendar-month,
+.oshi-memories__calendar-year {
+  height: 28px;
+
+  border: 1px solid var(--oshi-border);
+  border-radius: 4px;
+
+  background: rgba(0, 0, 0, 0.2);
+
+  color: var(--oshi-text-1);
+
+  font-size: 12px;
+}
+
+.oshi-memories__calendar-nav {
+  display: inline-flex;
+  flex: 0 0 28px;
+  align-items: center;
+  justify-content: center;
+
+  padding: 0;
+
+  cursor: pointer;
+}
+
+.oshi-memories__calendar-month {
+  flex: 1 1 auto;
+
+  min-width: 0;
+}
+
+.oshi-memories__calendar-year {
+  flex: 0 0 64px;
+
+  width: 64px;
+  padding-inline: 4px;
+}
+
+.oshi-memories__calendar-grid {
+  width: 100%;
+
+  border-collapse: collapse;
+
+  table-layout: fixed;
+}
+
+.oshi-memories__calendar-grid th {
+  padding: 2px 0;
+
+  color: var(--oshi-text-3);
+
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.oshi-memories__calendar-grid td {
+  padding: 1px;
+
+  text-align: center;
+}
+
+.oshi-memories__calendar-day {
+  width: 100%;
+  height: 30px;
+
+  padding: 0;
+
+  border: 1px solid transparent;
+  border-radius: 4px;
+
+  background: transparent;
+
+  color: var(--oshi-text-1);
+
+  font-size: 12px;
+
+  cursor: pointer;
+}
+
+.oshi-memories__calendar-day:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.oshi-memories__calendar-day[aria-pressed="true"] {
+  border-color: var(--creator-main);
+
+  background: rgba(255, 255, 255, 0.12);
+
+  font-weight: 700;
+}
+
+.oshi-memories__calendar-nav:focus-visible,
+.oshi-memories__calendar-month:focus-visible,
+.oshi-memories__calendar-year:focus-visible,
+.oshi-memories__calendar-day:focus-visible {
+  outline: 2px solid var(--theme-primary);
+  outline-offset: 1px;
+}
+
+.oshi-memories__calendar-hint {
+  margin: 6px 0 0;
+
+  color: var(--oshi-text-3);
+
+  font-size: 11px;
 }
 
 .oshi-videos__memories-step {
@@ -1518,12 +1702,6 @@
 
   .oshi-videos__controls:has(.oshi-videos__memories-step) .oshi-videos__memories-label {
     display: none;
-  }
-
-  .oshi-videos__controls .oshi-videos__memories-select {
-    width: 40px;
-
-    padding-inline: 3px;
   }
 }
 
@@ -3065,9 +3243,15 @@
     width: 24px;
   }
 
-  .oshi-videos__controls .oshi-videos__memories-select {
-    flex-grow: 1.3;
+  /* The single date button takes the width the two number dropdowns used to share; 28px high so a thumb can hit it. */
+  .oshi-videos__controls .oshi-memories__date {
+    flex: 1 1 auto;
+  }
 
-    padding-inline: 4px;
+  .oshi-videos__controls .oshi-memories__date-face {
+    flex: 1 1 auto;
+    justify-content: center;
+
+    height: 28px;
   }
 }

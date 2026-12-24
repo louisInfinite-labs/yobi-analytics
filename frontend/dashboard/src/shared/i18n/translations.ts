@@ -53,7 +53,12 @@ export type TranslationKey =
   | "memories.prevDayAria"
   | "memories.nextDayAria"
   | "memories.monthAria"
-  | "memories.dayAria"
+  | "memories.pickDateAria"
+  | "memories.calendarAria"
+  | "memories.prevMonthAria"
+  | "memories.nextMonthAria"
+  | "memories.yearAria"
+  | "memories.leapHint"
   | "memories.empty"
   | "memories.unavailable"
   | "memories.coverage"
@@ -381,7 +386,12 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
     "memories.prevDayAria": "前一天",
     "memories.nextDayAria": "後一天",
     "memories.monthAria": "月份",
-    "memories.dayAria": "日期",
+    "memories.pickDateAria": "選擇日期",
+    "memories.calendarAria": "日曆",
+    "memories.prevMonthAria": "上個月",
+    "memories.nextMonthAria": "下個月",
+    "memories.yearAria": "年份",
+    "memories.leapHint": "2 月 29 日只出現在閏年",
     "memories.empty": "往年的這一天沒有符合的影片",
     "memories.unavailable": "此創作者尚無可用的歷史資料",
     "memories.coverage": "資料庫收錄自 {{date}}",
@@ -709,7 +719,12 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
     "memories.prevDayAria": "Previous day",
     "memories.nextDayAria": "Next day",
     "memories.monthAria": "Month",
-    "memories.dayAria": "Day",
+    "memories.pickDateAria": "Choose date",
+    "memories.calendarAria": "Calendar",
+    "memories.prevMonthAria": "Previous month",
+    "memories.nextMonthAria": "Next month",
+    "memories.yearAria": "Year",
+    "memories.leapHint": "Feb 29 only exists in leap years",
     "memories.empty": "No matching videos on this date in earlier years",
     "memories.unavailable": "Historical data is not available for this creator yet",
     "memories.coverage": "Catalog covers from {{date}}",
@@ -1036,7 +1051,12 @@ const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
     "memories.prevDayAria": "前の日",
     "memories.nextDayAria": "次の日",
     "memories.monthAria": "月",
-    "memories.dayAria": "日",
+    "memories.pickDateAria": "日付を選択",
+    "memories.calendarAria": "カレンダー",
+    "memories.prevMonthAria": "前の月",
+    "memories.nextMonthAria": "次の月",
+    "memories.yearAria": "年",
+    "memories.leapHint": "2月29日はうるう年にのみあります",
     "memories.empty": "過去の年の同じ日に該当する動画はありません",
     "memories.unavailable": "このクリエイターの過去データはまだ利用できません",
     "memories.coverage": "データは{{date}}以降を収録",

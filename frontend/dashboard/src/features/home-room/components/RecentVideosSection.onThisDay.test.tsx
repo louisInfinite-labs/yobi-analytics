@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { RecentVideosSection } from "./RecentVideosSection"
@@ -67,6 +67,15 @@ const cardTitles = () => Array.from(document.querySelectorAll(".oshi-video-card_
 const cardMetas = () => Array.from(document.querySelectorAll(".oshi-video-card__meta")).map((node) => node.textContent)
 const yearLabels = () => Array.from(document.querySelectorAll(".oshi-memories__year-label")).map((node) => node.textContent)
 const cardCreators = () => Array.from(document.querySelectorAll(".oshi-video-card__creator")).map((node) => node.textContent)
+
+/** Picks a month/day through the calendar popup (desktop path) in the year it opens on. */
+async function pickDate(user: ReturnType<typeof userEvent.setup>, month: number, day: number) {
+  await user.click(screen.getByRole("button", { name: /^Choose date/ }))
+  const dialog = screen.getByRole("dialog", { name: "Calendar" })
+  await user.selectOptions(within(dialog).getByRole("combobox", { name: "Month" }), String(month))
+  if (month === 2 && day === 29) fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Year" }), { target: { value: "2024" } })
+  await user.click(dialog.querySelector(`button[data-day="${day}"]`)!)
+}
 
 async function open(onSelectVideo = vi.fn()) {
   window.localStorage.setItem("yobi.locale", "en")
@@ -211,27 +220,57 @@ describe("On this day: date navigation", () => {
 
   it("wraps across the year boundary and passes through February 29", async () => {
     const { user } = await open()
-    await user.selectOptions(screen.getByRole("combobox", { name: "Month" }), "12")
-    await user.selectOptions(screen.getByRole("combobox", { name: "Day" }), "31")
+    await pickDate(user, 12, 31)
     await user.click(screen.getByRole("button", { name: "Next day" }))
     await waitFor(() => expect(lastDate()).toEqual({ month: 1, day: 1 }))
 
-    await user.selectOptions(screen.getByRole("combobox", { name: "Month" }), "3")
-    await user.selectOptions(screen.getByRole("combobox", { name: "Day" }), "1")
+    await pickDate(user, 3, 1)
     await user.click(screen.getByRole("button", { name: "Previous day" }))
     await waitFor(() => expect(lastDate()).toEqual({ month: 2, day: 29 }))
   })
 
-  it("February offers the 29th and a month change keeps the day valid", async () => {
+  it("shows one date button between the two arrows and no Month or Day dropdown", async () => {
+    await open()
+    expect(screen.queryByRole("combobox", { name: "Month" })).toBeNull()
+    expect(screen.queryByRole("combobox", { name: "Day" })).toBeNull()
+    expect(screen.getAllByRole("button", { name: /^Choose date/ })).toHaveLength(1)
+  })
+
+  it("February 29 can be picked in a leap year and is absent (with a hint) in other years", async () => {
     const { user } = await open()
-    await user.selectOptions(screen.getByRole("combobox", { name: "Month" }), "1")
-    await user.selectOptions(screen.getByRole("combobox", { name: "Day" }), "31")
+    await user.click(screen.getByRole("button", { name: /^Choose date/ }))
+    const dialog = screen.getByRole("dialog", { name: "Calendar" })
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "Month" }), "2")
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Year" }), { target: { value: "2025" } })
+    expect(dialog.querySelector('button[data-day="29"]')).toBeNull()
+    expect(within(dialog).getByText("Feb 29 only exists in leap years")).toBeTruthy()
 
-    await user.selectOptions(screen.getByRole("combobox", { name: "Month" }), "2")
-
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Year" }), { target: { value: "2024" } })
+    await user.click(dialog.querySelector('button[data-day="29"]')!)
     await waitFor(() => expect(lastDate()).toEqual({ month: 2, day: 29 }))
-    const dayOptions = within(screen.getByRole("combobox", { name: "Day" })).getAllByRole("option")
-    expect(dayOptions).toHaveLength(29)
+    expect(screen.queryByRole("dialog", { name: "Calendar" })).toBeNull()
+  })
+
+  it("the year in the calendar never reaches the query", async () => {
+    const { user } = await open()
+    await user.click(screen.getByRole("button", { name: /^Choose date/ }))
+    const dialog = screen.getByRole("dialog", { name: "Calendar" })
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "Month" }), "7")
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Year" }), { target: { value: "2019" } })
+    await user.click(dialog.querySelector('button[data-day="4"]')!)
+    await waitFor(() => expect(lastDate()).toEqual({ month: 7, day: 4 }))
+  })
+
+  it("Escape closes the calendar without changing the date and returns focus to the button", async () => {
+    const { user } = await open()
+    const before = lastDate()
+    const trigger = screen.getByRole("button", { name: /^Choose date/ })
+    await user.click(trigger)
+    expect(screen.getByRole("dialog", { name: "Calendar" })).toBeTruthy()
+    await user.keyboard("{ArrowRight}{Escape}")
+    expect(screen.queryByRole("dialog", { name: "Calendar" })).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    expect(lastDate()).toEqual(before)
   })
 })
 
