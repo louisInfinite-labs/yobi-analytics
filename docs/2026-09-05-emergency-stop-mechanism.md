@@ -1,5 +1,7 @@
 # $2 通知 + $5 自動停 API 機制(2026-09-05)
 
+> Update (2026-12-25): `yobi-analytics-api` now has reserved concurrency 50. The restore steps below, which remove the setting, are out of date: set it back to 50. Do not repeat the publish or budget-threshold tests described below: both now stop the Production API. See [f37-production-deployment-safety.md](f37-production-deployment-safety.md#emergency-stop-sns-topic).
+
 記錄今晚喺 AWS Console 手動設好、已測試成功嘅支出防呆機制,對應 [`Roadmap.md`](../Roadmap.md) 5.3(Cost and Abuse Containment)。同 [`aws-setup.zh-TW.md`](aws-setup.zh-TW.md) 一樣嘅慣例:**呢份文件淨係記錄已經喺 Console 度做咗嘅設定,唔係「跑呢份文件就會生效」**——如果之後要喺另一個帳戶/環境重做,要人手跟住以下步驟逐步喺 Console 度做,或者用文件入面附嘅 CLI 指令。
 
 ---

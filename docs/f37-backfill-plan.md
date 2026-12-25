@@ -1,5 +1,7 @@
 # F37 historical start-time backfill plan (proposal; never run)
 
+> Historical: the backfill has since run. Do not run it again. See [f37-production-deployment-safety.md](f37-production-deployment-safety.md).
+
 Nothing here has been run against AWS or YouTube. Running any step that touches Production needs separate approval. Validated only against simulated AWS
 (`tests/f37_validation/test_backfill_on_moto.py`, `test_backfill_safety_on_moto.py`, `test_backfill_reconciliation_on_moto.py`) and in-memory fakes
 (`tests/scripts/backfill/test_backfill_video_actual_start.py`).
