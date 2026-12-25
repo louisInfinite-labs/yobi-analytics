@@ -1,4 +1,7 @@
-# F37 writer switch (on the F37 branch since 2026-12-01; nothing deployed)
+# F37 writer switch (designed 2026-12-01, before release)
+
+> Since released: the switch is on in Production for both writer functions. The rollout steps below are the original plan. See
+> [deployment safety](f37-production-deployment-safety.md).
 
 ## Why
 
@@ -79,10 +82,12 @@ Nothing ran against real AWS.
 
 4. Outside 17:30 to 18:30 JST for the history worker; wait for the next daily pipeline. Then the lifecycle (`yobi-analytics-livestream-lifecycle`) and watch
    two 5-minute cycles.
-5. To stop: the same command with `false`, lifecycle first. Stored starts stay. Do not return the collector or history worker to the packages live today
-   once starts exist.
+5. To stop: the same command with `false`, lifecycle first. Stored starts stay. Do not return the collector or history worker to a package from before F37
+   once starts exist. Then set the same value in `terraform/lambda.tf` and in the expected environments in
+   `tests/test_terraform_lambda_env_structure.py`, so that a later apply does not undo it.
 
-Terraform does not declare this variable: a later `terraform apply` that updates a writer function's environment would remove it, which switches writing off.
-That costs no stored start (the history worker keeps protecting the other writers' values), but starts stop being recorded without any error: **check both
-switches after any Terraform apply that touches a writer function.**
+Terraform declares this variable as `"true"` on both writer functions (`terraform/lambda.tf`), so an apply keeps it. It also means that after a manual
+`false`, **an apply that updates that function switches writing on again**: when stopping writes, change `lambda.tf` as well, and check both switches after
+any apply that touches a writer function. A newly created environment would start with writing on. This does not make `terraform apply` safe or approved:
+other drift remains ([deployment safety](f37-production-deployment-safety.md#terraform)).
 The identity that toggles needs `lambda:GetFunctionConfiguration` and `lambda:UpdateFunctionConfiguration` (not verified).

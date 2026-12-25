@@ -11,7 +11,7 @@ Where it differs from the older F37 plans (which were written before release), t
 2. Do not return the collector or history worker to a package from before F37. It can erase stored `actualStartAt` values.
 3. Do not run maintenance or backfill scripts that write the tracking manifest from `main`, or from any checkout older than F37.
 4. A merged pull request is not approval to deploy. Each Production deployment needs its own approval.
-5. Do not run `terraform apply` until a plan has been reviewed (see [Terraform](#terraform)).
+5. Do not run `terraform apply` until a plan has been reviewed and the apply approved (see [Terraform](#terraform)).
 6. Never publish to the emergency-stop SNS topic (see [Emergency stop](#emergency-stop-sns-topic)).
 
 ## Lambda inventory
@@ -56,12 +56,17 @@ Seven of these also carry the later topic-catalog fix (#187). The ranking reduce
 
 ## Terraform
 
-The configuration does not match what is live. **No `terraform plan` or `apply` was run to establish the effects below; they are inferred from the files,
+`terraform/lambda.tf` declares `YOBI_ACTUAL_START_WRITES = "true"` on both writer functions, matching live, so an apply is no longer expected to remove the
+switches (checked from source only). After a writer is switched off by hand, an apply would switch it on again unless the file is changed too.
+
+The configuration describes **Production only**: fixed resource names, no environment or workspace selector, no remote backend and no staging stack. It does not
+pin an AWS account or region, so nothing technically stops it being applied elsewhere, where writing would start on.
+
+Other drift remains, and **`terraform apply` is still not approved**. The configuration does not match what is live. **No `terraform plan` or `apply` was run to establish the effects below; they are inferred from the files,
 the local state's resource names and read-only AWS calls.**
 
 | Drift | Likely effect of an apply |
 |---|---|
-| `lambda.tf` sets the `history_worker` and `livestream_lifecycle` environments without `YOBI_ACTUAL_START_WRITES`, and does not ignore environment changes | The switch is removed and start recording stops, with no error or alarm |
 | `api-public-read`, its role and its integration are not in the applied configuration or local state. They were created by hand; [the proposal](../terraform/proposals/api_public_read.tf) is not read by Terraform | Terraform cannot manage or restore them |
 | `api_gateway.tf` lists `GET /creators/{creatorId}/videos/on-this-day` among the `api` routes, while live it points to `api-public-read` | Creating it fails because the route exists, or it gets pointed at a function that cannot serve it |
 | The live stage limits that route to 5 requests per second (burst 10); `api_gateway.tf` declares only the stage default | The per-route limit is removed |
@@ -69,9 +74,9 @@ the local state's resource names and read-only AWS calls.**
 An apply would also put the `api` reserved concurrency back to 50, which would reopen the API after an emergency stop (inferred).
 
 Before any future apply: align the configuration (or import the resources), produce a plan, and have it reviewed. The plan must not remove the writer
-switches, change the On this day integration or remove its limit.
+switches or change their intended values, change the On this day integration or remove its limit.
 
-After any approved infrastructure change, check that both writer functions still have the switch and that newly completed livestreams get a start.
+After any approved infrastructure change, check that both writer functions have the intended switch value and that newly completed livestreams get a start.
 
 ## Recovery
 
