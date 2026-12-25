@@ -1,5 +1,7 @@
 # F37 release plan (proposal; nothing here is deployed; last updated 2026-12-07)
 
+> Historical: F37 has since been released. Before any deployment, read [f37-production-deployment-safety.md](f37-production-deployment-safety.md).
+
 Each stage needs separate approval. The rule above all others: existing Production features must not regress. **F37 is not ready for Production**: the
 security and real-data checks below are open. Review results: [f37-security-review.md](f37-security-review.md). PR #176 is merged into `develop`
 (2026-12-07, merge commit `026e7ba`); **merging deployed nothing**.
