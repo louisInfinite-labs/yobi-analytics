@@ -38,6 +38,21 @@ DISPATCHER_ENVIRONMENT = {
     "HOLODEX_SSM_PARAMETER": "local.ssm_parameter_names.holodex_api_key",
     "YOUTUBE_API_KEY_SSM_PARAMETER": "local.ssm_parameter_names.youtube_api_key",
 }
+# The two F37 writers. Production runs them with the writer switch on; an apply replaces the whole map, so the block must list every live variable.
+WRITER_SWITCH = "YOBI_ACTUAL_START_WRITES"
+SWITCHED_WRITER_ENVIRONMENTS = {
+    "history_worker": {
+        "YOUTUBE_API_KEY_SSM_PARAMETER": "local.ssm_parameter_names.youtube_api_key",
+        "YOBI_HISTORY_BUCKET": "aws_s3_bucket.history.id",
+        WRITER_SWITCH: '"true"',
+    },
+    "livestream_lifecycle": {
+        "YOBI_STORAGE_BACKEND": '"dynamodb"',
+        "HOLODEX_SSM_PARAMETER": "local.ssm_parameter_names.holodex_api_key",
+        "YOUTUBE_API_KEY_SSM_PARAMETER": "local.ssm_parameter_names.youtube_api_key",
+        WRITER_SWITCH: '"true"',
+    },
+}
 # A variable holding the key VALUE itself (as opposed to a *_SECRET_NAME / *_SSM_PARAMETER locator) must never appear in any Lambda environment.
 PLAINTEXT_SECRET_VARIABLES = {"YOUTUBE_API_KEY", "HOLODEX_API_KEY", "YOBI_ADMIN_API_KEY", "VAPID_PRIVATE_KEY"}
 
@@ -133,3 +148,20 @@ def test_every_ssm_locator_is_a_reference_to_one_of_the_four_parameter_names():
         for name, expression in _environment_variables(block).items():
             if name.endswith("_SSM_PARAMETER"):
                 assert expression.removeprefix("local.ssm_parameter_names.") in names, (resource, name)
+
+
+def test_f37_writer_environments_are_exactly_the_expected_ones():
+    """Dropping the switch (only the exact value "true" records starts) or any other variable must fail here, before an apply does it."""
+    for name, expected in SWITCHED_WRITER_ENVIRONMENTS.items():
+        block = _resource_block(LAMBDA_TF, f'resource "aws_lambda_function" "{name}"')
+        assert _environment_variables(block) == expected, name
+
+
+def test_only_the_two_f37_writers_declare_the_writer_switch():
+    declaring = set()
+    for resource in re.findall(r'resource "aws_lambda_function" "(\w+)"', LAMBDA_TF):
+        block = _resource_block(LAMBDA_TF, f'resource "aws_lambda_function" "{resource}"')
+        if "environment" in block and WRITER_SWITCH in _environment_variables(block):
+            declaring.add(resource)
+
+    assert declaring == set(SWITCHED_WRITER_ENVIRONMENTS)

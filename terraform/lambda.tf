@@ -54,6 +54,9 @@ resource "aws_lambda_function" "history_worker" {
     variables = {
       YOUTUBE_API_KEY_SSM_PARAMETER = local.ssm_parameter_names.youtube_api_key
       YOBI_HISTORY_BUCKET           = aws_s3_bucket.history.id
+      # F37 writer switch: on in Production. Only the exact value "true" records actualStartAt; without it recording stops with no error
+      # (docs/f37-writer-switch.md). Declared so an apply keeps it. If it is switched off by hand, change it here too or the next apply turns it on again.
+      YOBI_ACTUAL_START_WRITES = "true"
     }
   }
 
@@ -197,6 +200,9 @@ resource "aws_lambda_function" "livestream_lifecycle" {
       YOBI_STORAGE_BACKEND          = "dynamodb"
       HOLODEX_SSM_PARAMETER         = local.ssm_parameter_names.holodex_api_key
       YOUTUBE_API_KEY_SSM_PARAMETER = local.ssm_parameter_names.youtube_api_key
+      # F37 writer switch: on in Production. Only the exact value "true" records actualStartAt; without it recording stops with no error
+      # (docs/f37-writer-switch.md). Declared so an apply keeps it. If it is switched off by hand, change it here too or the next apply turns it on again.
+      YOBI_ACTUAL_START_WRITES = "true"
     }
   }
 
