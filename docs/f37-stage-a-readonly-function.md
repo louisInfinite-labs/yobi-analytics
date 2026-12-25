@@ -1,5 +1,7 @@
 # F37 Stage A on a SEPARATE read-only function: deployment and rollback plan (proposal, 2026-12-02)
 
+> Historical: this release is done, although the text below is written as a proposal. For the Terraform position see [deployment safety](f37-production-deployment-safety.md#terraform).
+
 Recommended alternative to [the Stage A checklist](f37-stage-a-checklist.md), which updates the **existing** API function and keeps its shared role. Nothing here has been run
 against AWS. Every step needs approval. Run from the repository root in PowerShell 7. Stop at the first unexpected result. Before the route exists, use **Pre-route cleanup**;
 once it exists, use **Rollback**. Both need their own approval.
@@ -294,11 +296,10 @@ repeated after the next daily pipeline; R8 needs the writers updated; R9 is your
 
 ## Terraform, and keeping two functions in step
 
-`terraform/proposals/api_public_read.tf` (a function, an integration, a dedicated route, a one-route invoke permission) is a proposal in a folder Terraform does not read, so the live configuration is
-unchanged. If it is ever applied: remove the route's entry from `local.api_routes` in `api_gateway.tf` (otherwise two routes would claim the same key); expect a function with the placeholder
-package and a live route pointing at it until code is uploaded (500 meanwhile); import anything already created by the CLI first; and note that a later apply of the stage removes a route limit
-set by hand (as the checklist warns). It passed `terraform validate` on a scratch copy; `terraform plan` was not run (it reads AWS). **Do not run `terraform apply`**: the existing configuration has
-unapplied drift; use `-target` only after a reviewed plan. Terraform does not manage the role. `test_readonly_role_on_moto.py` keeps the proposal, the policy and this plan consistent.
+`terraform/api_public_read.tf` (a function, an integration, a dedicated route, a one-route invoke permission) describes what this release created, and
+`api_gateway.tf` holds the route's limit. None of those four resources is expected to be in Terraform state, so **do not run `terraform apply`**: see
+[deployment safety](f37-production-deployment-safety.md#terraform) for the import that has to come first. Terraform does not manage the role.
+`test_readonly_role_on_moto.py` keeps the definition, the policy and this plan consistent.
 
 After this release the On this day code lives in two functions. Every later API release must start from the then-live package **and** update the new function from the same build, or the route
 and the rest of the API drift apart (the shared function's copy of the route is not served: API Gateway sends that route to the new function only).
