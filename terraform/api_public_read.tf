@@ -1,4 +1,6 @@
-# PROPOSAL (never applied; kept in terraform/proposals, which Terraform does not read): a separate, read-only function for the public GET /creators/{creatorId}/videos/on-this-day route.
+# The separate, read-only function behind the public GET /creators/{creatorId}/videos/on-this-day route. It was created by hand on 2026-12-03 and is
+# live; this file describes it. It is not expected to be in Terraform state: every resource here must be imported before any apply
+# (docs/f37-production-deployment-safety.md, "Terraform").
 # The role is created by hand like the other roles (this project's CLI user has no IAM write access); its policy is terraform/manual-iam/policy-api-public-read.json
 # and its trust policy terraform/manual-iam/trust-api-public-read.json. Code is deployed with `aws lambda update-function-code` like every other function.
 locals {
@@ -32,7 +34,7 @@ resource "aws_apigatewayv2_integration" "api_public_read" {
   payload_format_version = "2.0"
 }
 
-# Replaces the entry "GET /creators/{creatorId}/videos/on-this-day" of local.api_routes (remove it there), so the route points at this function and nothing else does.
+# Deliberately not in local.api_routes: this route points at this function, and no other route does.
 resource "aws_apigatewayv2_route" "on_this_day" {
   api_id    = aws_apigatewayv2_api.http_api.id
   route_key = "GET /creators/{creatorId}/videos/on-this-day"
