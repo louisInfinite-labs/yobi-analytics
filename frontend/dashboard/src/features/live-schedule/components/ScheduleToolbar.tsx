@@ -1,10 +1,13 @@
+import { ChevronLeft, ChevronRight } from "lucide-react"
 import { ScheduleCreatorFilter } from "./ScheduleCreatorFilter"
 import type { CreatorFilterOption, ScheduleOrganizationFilter } from "../model/scheduleCreatorFilter"
-import type { Locale } from "../../../shared/i18n/translations"
+import { t, type Locale } from "../../../shared/i18n/translations"
 
 interface ScheduleToolbarProps {
   locale: Locale
   weekStart: Date
+  /** Moves the window by one week; absent = no arrows (no creator filter applied). */
+  onShiftWeek?: (weeks: -1 | 1) => void
   /** Creators the filter can pick (those with a stream in the schedule, favorites first). */
   creatorOptions: CreatorFilterOption[]
   /** The selected creators' channel ids; empty = no filter. */
@@ -22,14 +25,15 @@ function formatWeekRange(weekStart: Date, locale: Locale): string {
 }
 
 /** No manual timezone control -- the whole page is placed by the viewer's own browser/device timezone (see scheduleGrid.ts's use of
- * local Date getters), never a fixed JST toggle. The week range is a plain label with no previous/next arrows: this phase's data is always
- * the backend's own fixed today-through-+6-day window (GET /live-streams' 168-hour lookahead, no persisted history), so there is nothing to page into.
+ * local Date getters), never a fixed JST toggle. The week range gets previous/next arrows only while a creator filter is applied; without
+ * one it is a plain label.
  *
  * The creator filter opens a right-side drawer (ScheduleCreatorFilter): a searchable multi-select grouped and ordered like Live Status. Nothing
  * selected = every creator's streams; otherwise exactly the selected creators' streams (see scheduleCreatorFilter.ts). */
 export function ScheduleToolbar({
   locale,
   weekStart,
+  onShiftWeek,
   creatorOptions,
   selectedCreators,
   onSelectedCreatorsChange,
@@ -39,7 +43,17 @@ export function ScheduleToolbar({
   return (
     <div className="schedule-toolbar">
       <div className="week-selector schedule-control">
-        <span className="week-selector__label">{formatWeekRange(weekStart, locale)}</span>
+        {onShiftWeek && (
+          <button type="button" className="week-selector__arrow" onClick={() => onShiftWeek(-1)} aria-label={t(locale, "liveSchedule.prevWeekAria")}>
+            <ChevronLeft size={20} aria-hidden="true" />
+          </button>
+        )}
+        <span className="week-selector__label" aria-live="polite">{formatWeekRange(weekStart, locale)}</span>
+        {onShiftWeek && (
+          <button type="button" className="week-selector__arrow" onClick={() => onShiftWeek(1)} aria-label={t(locale, "liveSchedule.nextWeekAria")}>
+            <ChevronRight size={20} aria-hidden="true" />
+          </button>
+        )}
       </div>
 
       <ScheduleCreatorFilter

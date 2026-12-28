@@ -23,13 +23,13 @@ export function LiveSchedulePage() {
   const [selectedCreators, setSelectedCreators] = useState<string[]>([])
   const selectedSet = useMemo(() => new Set(selectedCreators), [selectedCreators])
   const [organization, setOrganization] = useState<ScheduleOrganizationFilter>("all")
-  const { weekStart, days, now, scheduleStreams, holdPreviousDay } = useWeeklySchedule(selectedSet, organization)
+  const { weekStart, days, now, filterChoiceStreams, holdPreviousDay, shiftWeek } = useWeeklySchedule(selectedSet, organization)
   const { favorites } = useFavoriteCreators()
-  // The filter dialog offers exactly the creators with an event on the displayed schedule, inside the chosen organization -- the same
-  // streams and the same organization rule the grid itself is built from. Stored selections and Favorites are never edited by this.
+  // The filter dialog offers the creators with an event on the displayed schedule or a stream still live from an earlier day, inside
+  // the chosen organization (the same organization rule the grid is built with). Stored selections and Favorites are never edited by this.
   const creatorOptions = useMemo(
-    () => buildCreatorFilterOptions(filterStreamsByOrganization(scheduleStreams, organization), favorites, getScheduleCreatorName),
-    [scheduleStreams, organization, favorites],
+    () => buildCreatorFilterOptions(filterStreamsByOrganization(filterChoiceStreams, organization), favorites, getScheduleCreatorName),
+    [filterChoiceStreams, organization, favorites],
   )
   const [selectedStream, setSelectedStream] = useState<ScheduledStream | null>(null)
   const [reminderStream, setReminderStream] = useState<ScheduledStream | null>(null)
@@ -56,6 +56,7 @@ export function LiveSchedulePage() {
         <ScheduleToolbar
           locale={locale}
           weekStart={weekStart}
+          onShiftWeek={selectedCreators.length > 0 ? shiftWeek : undefined}
           creatorOptions={creatorOptions}
           selectedCreators={selectedCreators}
           onSelectedCreatorsChange={setSelectedCreators}

@@ -1,8 +1,8 @@
 import { test, expect, devices, type Page } from "@playwright/test"
 import { pinEnglishLocale, trackPageErrors } from "./helpers/common"
 
-/** Schedule, in a real browser: (A) the overnight window follows the VIEWER's timezone, stays on a stream's ORIGINAL local start date across several
- * midnights while it is live or merely dropped out of the live list, and advances only when the BACKEND confirms the end -- never waiting for an
+/** Schedule, in a real browser: (A) the overnight window follows the VIEWER's timezone, stays on a stream's ORIGINAL local start date while it is live or
+ * merely dropped out of the live list, for at most 24 hours from when it went live, and advances sooner when the BACKEND confirms the end -- never waiting for an
  * archive; (B) the "+N" dialog opens on ONE tap and stays open on phones and tablets, and with a mouse. /live-streams is answered by the test itself
  * (including the backend's `recentlyEnded` list), so nothing here touches a real backend. System Chrome is used (no browser download). */
 
@@ -95,7 +95,7 @@ for (const zone of ZONES) {
   })
 }
 
-test.describe("overnight window held across several local midnights, released only when the backend confirms the end (viewer UTC+10)", () => {
+test.describe("overnight window held for at most 24 hours, released sooner when the backend confirms the end (viewer UTC+10)", () => {
   test.use({ timezoneId: "Australia/Brisbane" })
   const DAY_MS = 24 * 3_600_000
   const STARTED = "2026-10-15T12:00:00Z" // Thu Oct 15 22:00 AEST
@@ -109,35 +109,22 @@ test.describe("overnight window held across several local midnights, released on
     await page.clock.resume()
   }
 
-  test("Oct 16 00:30 live -> still live across the Oct 17 and Oct 18 midnights (also after a reload) -> Oct 18 02:00 backend confirms", async ({ page }) => {
+  test("a stream still live holds its start day for 24 hours, then the window follows today (also after a reload)", async ({ page }) => {
     const state: MockState = { streams: [liveStream("v-marathon", "aizawa_ema", STARTED)], recentlyEnded: [] }
     await open(page, state)
     await expect.poll(() => todayIndex(page)).toBe(1)
-    expect((await headerDates(page))[0]).toBe("10/15") // LIVE: the schedule starts Oct 15
-
-    await page.clock.fastForward(DAY_MS) // Sat Oct 17 00:30 AEST -- the second midnight, still live
-    await page.clock.runFor(125_000)
-    await expect.poll(() => todayIndex(page)).toBe(2)
     expect(await headerDates(page)).toEqual(OCT)
 
-    await page.reload() // the tab is reloaded: the stream is still live and still remembered
-    await page.clock.resume()
-    await expect.poll(() => todayIndex(page)).toBe(2)
-    expect((await headerDates(page))[0]).toBe("10/15")
-
-    state.streams = [] // it drops out of the live list on Oct 18 shortly before the backend confirms it
-    await page.clock.fastForward(DAY_MS) // Sun Oct 18 00:30 AEST -- the third midnight
-    await page.clock.runFor(125_000)
-    await expect.poll(() => todayIndex(page)).toBe(3)
-    expect(await headerDates(page)).toEqual(OCT)
-    await expect(headers(page)).toHaveCount(7)
-
-    state.recentlyEnded = [confirmedEnded("v-marathon")] // the backend polling confirms the end -- its archive lookup has only just begun
-    await page.clock.fastForward(90 * 60_000) // Oct 18 02:00 AEST
+    await page.clock.fastForward(DAY_MS) // Sat Oct 17 00:30 AEST -- 26.5 hours after it went live, still live
     await page.clock.runFor(125_000)
     await expect.poll(() => todayIndex(page)).toBe(0)
-    expect(await headerDates(page)).toEqual(["10/18", "10/19", "10/20", "10/21", "10/22", "10/23", "10/24"])
-    expect(state.archiveRequests ?? []).toEqual([]) // at no point did the Schedule ask for archive data
+    expect((await headerDates(page))[0]).toBe("10/17")
+
+    await page.reload()
+    await page.clock.resume()
+    await expect.poll(() => todayIndex(page)).toBe(0)
+    expect((await headerDates(page))[0]).toBe("10/17")
+    expect(state.archiveRequests ?? []).toEqual([])
   })
 
   test("the archive lookup's state is irrelevant: pending, handed off to the daily task or available all release the date the same", async ({ page }) => {
@@ -172,7 +159,7 @@ test.describe("overnight window held across several local midnights, released on
     await expect(page.locator(".day-column").nth(0).locator(".stream-avatar-button")).toHaveCount(1)
   })
 
-  test("a dropped, unconfirmed stream is still held 13 hours on, and forgotten once 24 h have passed since it was last seen live (no confirmation can still be listed)", async ({ page }) => {
+  test("a dropped, unconfirmed stream is still held 13 hours on, and released once 24 h have passed since it went live", async ({ page }) => {
     const state: MockState = { streams: [liveStream("v-marathon", "aizawa_ema", STARTED)], recentlyEnded: [] }
     await open(page, state)
     await expect.poll(() => todayIndex(page)).toBe(1)
@@ -184,7 +171,7 @@ test.describe("overnight window held across several local midnights, released on
     await expect.poll(() => todayIndex(page)).toBe(1)
     expect((await headerDates(page))[0]).toBe("10/15")
 
-    await page.clock.fastForward(26 * 3_600_000) // Oct 17 15:30 -- more than 24 h after the page last saw it live: no confirmation can still be listed
+    await page.clock.fastForward(26 * 3_600_000) // Oct 17 15:30 -- more than 24 h after it went live
     await page.clock.runFor(125_000)
     await expect.poll(() => todayIndex(page)).toBe(0)
     expect((await headerDates(page))[0]).toBe("10/17") // forgotten: the window starts on today again

@@ -1,9 +1,9 @@
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
 import { useMinuteClock } from "../../../shared/time/minuteClock"
 import { getCreatorById, toLegacyRosterId } from "../../../entities/creator/data/creatorRegistry"
 import { useLiveStreams } from "../../../shared/api/hooks/useLiveStreams"
 import type { LiveStreamDto } from "../../../shared/api/liveStreams"
-import { SLOT_COUNT, getWeekDays, isSameDay, slotIndexForMs } from "../model/scheduleGrid"
+import { DAYS_PER_WEEK, SLOT_COUNT, getWeekDays, isSameDay, slotIndexForMs } from "../model/scheduleGrid"
 import type { ScheduledStream } from "../model/scheduledStream"
 import { filterStreamsByCreators, filterStreamsByOrganization, type ScheduleOrganizationFilter } from "../model/scheduleCreatorFilter"
 import { useOvernightHold } from "./useOvernightHold"
@@ -52,10 +52,11 @@ export interface ScheduleDay {
  * streams per creator, not the single current-status model useCreatorStatuses
  * already exposes for Home/Live Status). Sourced from Yobi's own GET
  * /live-streams via the shared useLiveStreams poll -- live + upcoming only,
- * windowed to the backend's own 168-hour/7-day lookahead, so the displayed
- * range is always today through the next 6 days with no page-back/forward
- * navigation (there is no historical or further-out data to page into in
- * this phase). */
+ * windowed to the backend's own 168-hour/7-day lookahead. The window starts
+ * today (or briefly on an overnight stream's start day, see useOvernightHold).
+ * While a creator filter is applied it can also be moved a week at a time, which
+ * reaches the start week of a stream that has been live for days; there is no
+ * other historical data to page into. */
 export function useWeeklySchedule(selectedChannelIds: ReadonlySet<string> = NO_CREATOR_FILTER, organization: ScheduleOrganizationFilter = "all") {
   // The one shared minute clock (also used by Home): the same stream reads the same countdown on both pages.
   const now = useMinuteClock()
@@ -67,11 +68,23 @@ export function useWeeklySchedule(selectedChannelIds: ReadonlySet<string> = NO_C
   const month = now.getMonth()
   const dayOfMonth = now.getDate()
   const today = useMemo(() => new Date(year, month, dayOfMonth), [year, month, dayOfMonth])
-  // Normally the window starts today. While an overnight stream is unresolved (still live, or dropped from the live list but not yet CONFIRMED ended by the backend -- never waiting on an archive)
-  // it starts on that stream's ORIGINAL local start day instead, however many midnights ago that was, and stays there until the stream is resolved --
-  // never moved forward to keep today in view. Always exactly seven calendar days from that start (so today can fall outside them after six days).
+  // Normally the window starts today. While an overnight stream that went live at most 24 hours ago is unresolved (still live, or dropped
+  // from the live list but not yet CONFIRMED ended by the backend) it starts on that stream's local start day instead, as long as the
+  // seven days from there still include today.
   const heldStart = useOvernightHold({ streams, recentlyEnded, neverStarted, today, now, fetched: fetchedThisSession !== false })
-  const weekStart = heldStart ?? today
+  const currentStart = heldStart ?? today
+  // The week the user moved to with < / >; null = follow the current week. Kept as a date, so neither midnight nor a hold change moves
+  // it, and dropped as soon as the creator filter is cleared.
+  const [viewedStart, setViewedStart] = useState<Date | null>(null)
+  const creatorFiltered = selectedChannelIds.size > 0
+  if (!creatorFiltered && viewedStart) setViewedStart(null)
+  const weekStart = (creatorFiltered ? viewedStart : null) ?? currentStart
+  const shiftWeek = (weeks: -1 | 1) => {
+    const next = new Date(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate() + weeks * DAYS_PER_WEEK)
+    const end = new Date(next.getFullYear(), next.getMonth(), next.getDate() + DAYS_PER_WEEK)
+    // A window that contains today IS the current week.
+    setViewedStart(next <= today && today < end ? null : next)
+  }
   const holdPreviousDay = weekStart.getTime() < today.getTime()
 
   const rawStreams = useMemo(
@@ -95,6 +108,19 @@ export function useWeeklySchedule(selectedChannelIds: ReadonlySet<string> = NO_C
     [scheduleStreams, selectedChannelIds, organization],
   )
 
+  // What the creator filter offers: the displayed days' streams, streams still live from an earlier day (otherwise a creator whose only
+  // stream began weeks ago could not be picked, and so its start week could not be reached), and any loaded stream of a selected creator
+  // (so one can always be un-picked, whichever week is shown).
+  const filterChoiceStreams = useMemo(
+    () => [
+      ...scheduleStreams,
+      ...rawStreams.filter(
+        (stream) => !scheduleStreams.includes(stream) && (selectedChannelIds.has(stream.channelId) || (stream.status === "live" && stream.scheduledStartMs < today.getTime())),
+      ),
+    ],
+    [scheduleStreams, rawStreams, today, selectedChannelIds],
+  )
+
   const days = useMemo<ScheduleDay[]>(() => {
     return weekDays.map((date) => {
       const slots: ScheduledStream[][] = Array.from({ length: SLOT_COUNT }, () => [])
@@ -107,5 +133,5 @@ export function useWeeklySchedule(selectedChannelIds: ReadonlySet<string> = NO_C
     })
   }, [weekDays, visibleStreams, today])
 
-  return { weekStart, days, now, scheduleStreams, holdPreviousDay }
+  return { weekStart, days, now, scheduleStreams, filterChoiceStreams, holdPreviousDay, shiftWeek }
 }

@@ -117,24 +117,24 @@ describe.each(ZONES)("member-only date hold -- viewer timezone %s", (tz) => {
     expect(result.current.scheduleStreams.map((stream) => stream.videoId).sort()).toEqual(["group-live-today", "group-upcoming", "staff-upcoming"])
   })
 
-  it("a member and a group both overnight: only the member decides the held day (a group that started EARLIER cannot pull it back)", () => {
+  it("a member stream from today and a group stream from yesterday: the group cannot pull the window back", () => {
     afterMidnight()
-    mockStreams([dto("station", GROUP, new Date(2026, 8, 21, 10, 0, 0)), dto("member-overnight", MEMBER, wed2200())])
+    mockStreams([dto("station", GROUP, new Date(2026, 8, 23, 10, 0, 0)), dto("member-today", MEMBER, new Date(2026, 8, 24, 0, 10, 0))])
 
     const { result } = renderHook(() => useWeeklySchedule())
 
-    expect(result.current.weekStart).toEqual(new Date(2026, 8, 23)) // the member's start day, not Sep 21
-    expect(placedIds(result.current.days)).toEqual(["member-overnight"])
+    expect(result.current.weekStart).toEqual(new Date(2026, 8, 24))
+    expect(placedIds(result.current.days)).toEqual(["member-today"])
   })
 
   it("the member hold still resolves normally: once the backend confirms the member's end the window returns to today", async () => {
     afterMidnight()
-    mockStreams([dto("member-overnight", MEMBER, wed2200()), dto("station", GROUP, new Date(2026, 8, 21, 10, 0, 0))])
+    mockStreams([dto("member-overnight", MEMBER, wed2200()), dto("station", GROUP, new Date(2026, 8, 23, 10, 0, 0))])
     const { result, rerender } = renderHook(() => useWeeklySchedule())
     await flush()
     expect(result.current.weekStart).toEqual(new Date(2026, 8, 23))
 
-    mockStreams([dto("station", GROUP, new Date(2026, 8, 21, 10, 0, 0))], [ended("member-overnight")])
+    mockStreams([dto("station", GROUP, new Date(2026, 8, 23, 10, 0, 0))], [ended("member-overnight")])
     rerender()
     await flush()
 
@@ -147,8 +147,8 @@ describe.each(ZONES)("member-only date hold -- viewer timezone %s", (tz) => {
     window.localStorage.setItem(
       "yobi.schedule.overnightPending",
       JSON.stringify({
-        "old-group": { creatorId: GROUP, startMs: new Date(2026, 8, 21, 10, 0, 0).getTime(), lastSeenMs: recent },
-        "old-staff": { creatorId: STAFF, startMs: new Date(2026, 8, 22, 10, 0, 0).getTime(), lastSeenMs: recent },
+        "old-group": { creatorId: GROUP, startMs: new Date(2026, 8, 23, 10, 0, 0).getTime(), lastSeenMs: recent },
+        "old-staff": { creatorId: STAFF, startMs: new Date(2026, 8, 23, 11, 0, 0).getTime(), lastSeenMs: recent },
       }),
     )
     resetAllSharedStateForTests()
