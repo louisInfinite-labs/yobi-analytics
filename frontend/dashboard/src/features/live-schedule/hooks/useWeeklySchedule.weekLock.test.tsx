@@ -45,14 +45,15 @@ afterAll(() => {
 
 describe("24-hour limit on holding the schedule's start day", () => {
   it.each([
-    ["13 hours", 13 * HOUR, new Date(2026, 11, 27)],
-    ["exactly 24 hours", 24 * HOUR, new Date(2026, 11, 27)],
-    ["24 hours and one minute", 24 * HOUR + 60_000, new Date(2026, 11, 28)],
-    ["13 days", 13 * 24 * HOUR, new Date(2026, 11, 28)],
-  ])("live for %s", (_label, age, expected) => {
+    ["13 hours", 13 * HOUR, 27],
+    ["exactly 24 hours", 24 * HOUR, 27],
+    ["24 hours and one minute", 24 * HOUR + 60_000, 28],
+    ["13 days", 13 * 24 * HOUR, 28],
+  ])("live for %s", (_label, age, startDay) => {
     mockStreams([live(ago(age))])
     const { result } = renderHook(() => useWeeklySchedule())
-    expect(result.current.weekStart).toEqual(expected)
+    // Built here, not in the table: the table is evaluated before the viewer timezone is set.
+    expect(result.current.weekStart).toEqual(new Date(2026, 11, startDay))
   })
 
   it("returns to the current week by itself when the limit passes", async () => {
