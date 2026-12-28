@@ -4,12 +4,14 @@ from pathlib import Path
 from api import api_handler
 
 API_GATEWAY_TF = Path(__file__).parent.parent / "terraform" / "api_gateway.tf"
+PUBLIC_READ_TF = API_GATEWAY_TF.parent / "api_public_read.tf"  # the one route that has its own function
 
 
 def _terraform_routes() -> set[str]:
     block = re.search(r"api_routes\s*=\s*\[(.*?)\]", API_GATEWAY_TF.read_text(encoding="utf-8"), re.DOTALL)
     assert block is not None, "api_routes list not found in api_gateway.tf"
-    return set(re.findall(r'"((?:GET|POST|PUT|DELETE) [^"]+)"', block.group(1)))
+    dedicated = re.findall(r'route_key\s*=\s*"((?:GET|POST|PUT|DELETE) [^"]+)"', PUBLIC_READ_TF.read_text(encoding="utf-8"))
+    return set(re.findall(r'"((?:GET|POST|PUT|DELETE) [^"]+)"', block.group(1))) | set(dedicated)
 
 
 # Handlers registered in api_handler with no API Gateway route. Nothing in the repo (docs, callers,

@@ -25,6 +25,13 @@ resource "aws_apigatewayv2_stage" "default" {
     throttling_burst_limit = 20
     throttling_rate_limit  = 10
   }
+
+  # The public, unauthenticated On this day route has its own, lower limit (api_public_read.tf).
+  route_settings {
+    route_key              = aws_apigatewayv2_route.on_this_day.route_key
+    throttling_burst_limit = 10
+    throttling_rate_limit  = 5
+  }
 }
 
 locals {
@@ -38,7 +45,6 @@ locals {
     "GET /creators/{creatorId}/videos/ranking",
     "GET /creators/{creatorId}/videos/recent",
     "GET /creators/{creatorId}/videos/search",
-    "GET /creators/{creatorId}/videos/on-this-day",
     "GET /creators/{creatorId}/oshi-status",
     "GET /creators/{creatorId}/milestones",
     "GET /milestones",

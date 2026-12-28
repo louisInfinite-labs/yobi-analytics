@@ -344,16 +344,16 @@ def test_importing_the_handler_and_refusing_a_bad_request_make_no_aws_call():
     assert result["calls"] == [] and all(status in (400, 404) for status in result["status"]), result
 
 
-# --- the Terraform proposal and the plan say what the policy assumes ----------------------------------------------------------------------------
+# --- the Terraform definition and the plan say what the policy assumes --------------------------------------------------------------------------
 
-PROPOSAL = ROOT / "terraform" / "proposals" / "api_public_read.tf"
+DEFINITION = ROOT / "terraform" / "api_public_read.tf"
 PLAN = ROOT / "docs" / "f37-stage-a-readonly-function.md"
 FUNCTION, ROLE, ROUTE = "yobi-analytics-api-public-read", "yobi-analytics-api-public-read-role", "GET /creators/{creatorId}/videos/on-this-day"
 
 
-def test_the_terraform_proposal_matches_the_policy_and_the_plan():
+def test_the_terraform_definition_matches_the_policy_and_the_plan():
     """Names, concurrency, the missing environment, the one-route permission and the absence of any IAM resource, so the three documents cannot drift apart."""
-    text = PROPOSAL.read_text(encoding="utf-8")
+    text = DEFINITION.read_text(encoding="utf-8")
     assert f'function_name = "{FUNCTION}"' in text and f"role/{ROLE}" in text and "reserved_concurrent_executions = 20" in text
     assert "environment {" not in text and "aws_iam_" not in text, "the function carries no variable and Terraform makes no IAM resource"
     assert text.count('resource "aws_lambda_function"') == 1 and text.count('resource "aws_apigatewayv2_route"') == 1
@@ -368,8 +368,42 @@ def test_the_terraform_proposal_matches_the_policy_and_the_plan():
     assert FUNCTION in plan and ROLE in plan and "--reserved-concurrent-executions 20" in plan and "terraform/manual-iam/policy-api-public-read.json" in plan
 
 
-def test_the_proposal_is_not_part_of_the_live_terraform_configuration():
-    """Terraform reads only the root folder: the proposal sits one level down, and nothing in the root mentions the new function or role."""
+def test_only_the_dedicated_route_reaches_the_public_read_function():
+    """A move of the route back to the shared function, a second route or integration to this one, or a lost limit must fail here."""
     root_files = sorted((ROOT / "terraform").glob("*.tf"))
-    assert root_files and PROPOSAL.parent != ROOT / "terraform"
-    assert not [path.name for path in root_files if FUNCTION in path.read_text(encoding="utf-8") or ROLE in path.read_text(encoding="utf-8")]
+    assert [path.name for path in root_files if FUNCTION in path.read_text(encoding="utf-8") or ROLE in path.read_text(encoding="utf-8")] == [DEFINITION.name]
+    everything = "".join(path.read_text(encoding="utf-8") for path in root_files)
+    assert everything.count(f'"{ROUTE}"') == 1, "declared once, and so not in the shared function's api_routes"
+    assert everything.count("aws_apigatewayv2_integration.api_public_read.id") == 1
+    definition = DEFINITION.read_text(encoding="utf-8")
+    assert 'target    = "integrations/${aws_apigatewayv2_integration.api_public_read.id}"' in definition
+    assert "integration_uri        = aws_lambda_function.api_public_read.arn" in definition
+
+
+def _settings(text: str, resource: str) -> dict:
+    """Name -> value of every assignment in one resource block, comments ignored, so a value is compared whole and never as a substring."""
+    [block] = re.findall(rf'resource "{resource}" \{{\n(.*?)\n\}}', text, re.DOTALL)
+    return dict(re.findall(r"^\s*(\w+)\s*=\s*(.+?)\s*$", block, re.MULTILINE))
+
+
+def test_the_definition_is_exactly_the_live_one():
+    """A wider invoke permission, another concurrency or size, an added authorizer, or a lost ignore_changes (an apply would then upload the placeholder) must fail."""
+    text = DEFINITION.read_text(encoding="utf-8")
+    assert _settings(text, 'aws_lambda_function" "api_public_read') == {
+        "function_name": f'"{FUNCTION}"', "role": "local.api_public_read_role_arn", "handler": '"api.api_handler.lambda_handler"', "runtime": '"python3.12"',
+        "timeout": "25", "memory_size": "1024", "filename": "local.lambda_placeholder_zip", "reserved_concurrent_executions": "20",
+        "ignore_changes": "[filename, source_code_hash]"}
+    assert _settings(text, 'aws_lambda_permission" "apigw_invoke_api_public_read') == {
+        "statement_id": '"apigateway-invoke-on-this-day"', "action": '"lambda:InvokeFunction"',
+        "function_name": "aws_lambda_function.api_public_read.function_name", "principal": '"apigateway.amazonaws.com"',
+        "source_arn": '"${aws_apigatewayv2_api.http_api.execution_arn}/*/GET/creators/*/videos/on-this-day"'}
+    assert set(_settings(text, 'aws_apigatewayv2_route" "on_this_day')) == {"api_id", "route_key", "target"}
+    assert set(_settings(text, 'aws_apigatewayv2_integration" "api_public_read')) == {"api_id", "integration_type", "integration_uri", "payload_format_version"}
+
+
+def test_the_on_this_day_route_keeps_its_own_request_limit():
+    gateway = (ROOT / "terraform" / "api_gateway.tf").read_text(encoding="utf-8")
+    [limit] = re.findall(r"\n  route_settings \{(.*?)\n  \}", gateway, re.DOTALL)
+    assert dict(re.findall(r"(\w+)\s*=\s*(\S+)", limit)) == {
+        "route_key": "aws_apigatewayv2_route.on_this_day.route_key", "throttling_burst_limit": "10", "throttling_rate_limit": "5"}
+    assert re.search(r"default_route_settings \{\s*throttling_burst_limit = 20\s*throttling_rate_limit\s*= 10\s*\}", gateway)

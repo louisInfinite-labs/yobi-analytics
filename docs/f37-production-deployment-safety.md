@@ -62,18 +62,34 @@ switches (checked from source only). After a writer is switched off by hand, an 
 The configuration describes **Production only**: fixed resource names, no environment or workspace selector, no remote backend and no staging stack. It does not
 pin an AWS account or region, so nothing technically stops it being applied elsewhere, where writing would start on.
 
-Other drift remains, and **`terraform apply` is still not approved**. The configuration does not match what is live. **No `terraform plan` or `apply` was run to establish the effects below; they are inferred from the files,
-the local state's resource names and read-only AWS calls.**
+**`terraform apply` is still not approved.** **No `terraform plan` or `apply` was run; the effects described here are inferred from the files, the local state's
+resource names and read-only AWS calls.** Only the writer environments, the On this day resources, the route list, the stage limits and the `api` and
+public-read concurrency were compared with live; other resources were not.
 
-| Drift | Likely effect of an apply |
+`terraform/api_public_read.tf` and `api_gateway.tf` now describe the public-read function, its integration, route, invoke permission and route limit as
+they are live (compared 2026-12-25). **None of the first four is expected to be in Terraform state**: the function and route are recorded as absent, and the
+integration and permission are inferred to be. Until they are imported, an apply tries to create the function, which already exists, so that step should fail
+and the rest of the four are skipped; other changes may already have been made by then. The role stays hand-managed and is only referenced by name.
+
+The local state exists only in the original checkout's `terraform/` folder. A new clone or worktree has none, so an apply there would try to create everything.
+
+Importing changes Terraform state and needs separate approval. It has not been run. **Import all four before any apply** (one command each). A partial import is dangerous: with the
+function and route imported but not the integration, an apply would create a second integration and move the live route to it. Read the ids with `aws apigatewayv2 get-routes` and `get-integrations`.
+
+| Resource | Import id |
 |---|---|
-| `api-public-read`, its role and its integration are not in the applied configuration or local state. They were created by hand; [the proposal](../terraform/proposals/api_public_read.tf) is not read by Terraform | Terraform cannot manage or restore them |
-| `api_gateway.tf` lists `GET /creators/{creatorId}/videos/on-this-day` among the `api` routes, while live it points to `api-public-read` | Creating it fails because the route exists, or it gets pointed at a function that cannot serve it |
-| The live stage limits that route to 5 requests per second (burst 10); `api_gateway.tf` declares only the stage default | The per-route limit is removed |
+| `aws_lambda_function.api_public_read` | `yobi-analytics-api-public-read` |
+| `aws_apigatewayv2_integration.api_public_read` | `<api id>/<integration id>` |
+| `aws_apigatewayv2_route.on_this_day` | `<api id>/<route id>` |
+| `aws_lambda_permission.apigw_invoke_api_public_read` | `yobi-analytics-api-public-read/apigateway-invoke-on-this-day` |
+
+After importing, expect the plan to add the provider's default tags to the function, which has none today. Review anything else it shows.
+
+After importing, apply only from a checkout that contains `api_public_read.tf`: an older branch would plan to delete these live resources.
 
 An apply would also put the `api` reserved concurrency back to 50, which would reopen the API after an emergency stop (inferred).
 
-Before any future apply: align the configuration (or import the resources), produce a plan, and have it reviewed. The plan must not remove the writer
+Before any future apply: import the resources, align any remaining differences, produce a plan, and have it reviewed. The plan must not remove the writer
 switches or change their intended values, change the On this day integration or remove its limit.
 
 After any approved infrastructure change, check that both writer functions have the intended switch value and that newly completed livestreams get a start.

@@ -1,5 +1,8 @@
 # F37 Stage A on the EXISTING API: deployment and rollback checklist
 
+> Historical: this release is done. The statements below that `api_gateway.tf` has no per-route limit and lists the On this day route are out of date.
+> Do not run `terraform apply`: see [deployment safety](f37-production-deployment-safety.md#terraform).
+
 > **2026-12-02:** the recommended Stage A is [a separate read-only function](f37-stage-a-readonly-function.md), which leaves this function and its role untouched. This checklist is the
 > fallback that replaces the shared function's code and keeps its shared, **not read-only** role (see [the security review](f37-security-review.md)).
 
