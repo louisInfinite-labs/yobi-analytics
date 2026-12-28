@@ -89,6 +89,7 @@
 
 .schedule-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }
@@ -119,9 +120,38 @@
   padding-inline: 0;
 
   display: grid;
-  grid-template-columns: auto;
+  grid-auto-flow: column;
+  grid-auto-columns: auto;
+  align-items: stretch;
 
   overflow: hidden;
+}
+
+/* With arrows: room for two 44px targets, and one label width for every week so the header never re-wraps under the pointer. */
+.week-selector:has(.week-selector__arrow) {
+  height: 46px;
+}
+
+.week-selector:has(.week-selector__arrow) .week-selector__label {
+  min-width: 12.5em;
+}
+
+.week-selector__arrow {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+
+  display: grid;
+  place-items: center;
+}
+
+.week-selector__arrow:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -4px;
 }
 
 .week-selector__label {

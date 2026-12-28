@@ -44,10 +44,10 @@ const reload = () => resetAllSharedStateForTests() // only localStorage survives
 
 // The four streams of the incident: member channels whose streams ran on Nov 12-13 and ended long ago, still listed as live in a stale cache.
 const GHOSTS = [
-  dto("2h5zCDLxXrA", "ichijou_ririka", new Date(2026, 10, 12, 21, 0)),
-  dto("CpqdVhyXtfU", "kurumi_noa", new Date(2026, 10, 13, 13, 45)),
-  dto("Fuz7OI0sD-A", "ginjo_saine", new Date(2026, 10, 13, 16, 0)),
-  dto("tOAgPp4r7Is", "kaga_nazuna", new Date(2026, 10, 13, 16, 20)),
+  dto("2h5zCDLxXrA", "ichijou_ririka", new Date(2026, 10, 15, 1, 0)),
+  dto("CpqdVhyXtfU", "kurumi_noa", new Date(2026, 10, 15, 13, 45)),
+  dto("Fuz7OI0sD-A", "ginjo_saine", new Date(2026, 10, 15, 16, 0)),
+  dto("tOAgPp4r7Is", "kaga_nazuna", new Date(2026, 10, 15, 16, 20)),
 ]
 const legacyEntry = (creatorId: string, start: Date, lastSeen: Date) => ({ creatorId, startMs: start.getTime(), lastSeenMs: lastSeen.getTime() })
 
@@ -87,7 +87,7 @@ describe.each(ZONES)("Schedule window vs stale / cached overnight state -- viewe
 
   describe("the incident: a previous session's cached response must not count as 'seen live'", () => {
     it("streams listed live only by the cached first render are never stored, and the window is today once the fresh response lands", async () => {
-      at(15, 23, 25, 41)
+      at(16, 0, 30, 41)
       mockStreams(GHOSTS, { fetched: false }) // the cached first render
       const { result, rerender } = renderHook(() => useWeeklySchedule())
       await flush()
@@ -98,13 +98,13 @@ describe.each(ZONES)("Schedule window vs stale / cached overnight state -- viewe
       await flush()
       await tick()
 
-      expect(result.current.weekStart).toEqual(new Date(2026, 10, 15))
+      expect(result.current.weekStart).toEqual(new Date(2026, 10, 16))
       expect(result.current.holdPreviousDay).toBe(false)
       expect(stored()).toEqual({})
     })
 
     it("a second cold load with the same stale cache still stores nothing (the 24 h clock is never re-armed)", async () => {
-      at(15, 23, 25, 41)
+      at(16, 0, 30, 41)
       for (let load = 0; load < 3; load++) {
         reload()
         mockStreams(GHOSTS, { fetched: false })
@@ -119,7 +119,7 @@ describe.each(ZONES)("Schedule window vs stale / cached overnight state -- viewe
     })
 
     it("a session that never gets a fresh response stores nothing from the cache either", async () => {
-      at(15, 23, 25, 41)
+      at(16, 0, 30, 41)
       mockStreams(GHOSTS, { fetched: false })
       renderHook(() => useWeeklySchedule())
       await flush()
@@ -132,49 +132,49 @@ describe.each(ZONES)("Schedule window vs stale / cached overnight state -- viewe
 
   describe("stale / orphaned persisted entries recover on their own (no manual localStorage clearing)", () => {
     const seedIncidentEntries = () => {
-      const stamp = new Date(2026, 10, 15, 23, 25, 41) // all four with the same recent lastSeen, exactly as found in the affected browser
+      const stamp = new Date(2026, 10, 16, 0, 20, 41) // all four with the same recent lastSeen, exactly as found in the affected browser
       window.localStorage.setItem(
         KEY,
         JSON.stringify({
-          "2h5zCDLxXrA": legacyEntry("ichijou_ririka", new Date(2026, 10, 12, 21, 0), stamp),
-          CpqdVhyXtfU: legacyEntry("kurumi_noa", new Date(2026, 10, 13, 13, 45), stamp),
-          "Fuz7OI0sD-A": legacyEntry("ginjo_saine", new Date(2026, 10, 13, 16, 0), stamp),
-          tOAgPp4r7Is: legacyEntry("kaga_nazuna", new Date(2026, 10, 13, 16, 20), stamp),
+          "2h5zCDLxXrA": legacyEntry("ichijou_ririka", new Date(2026, 10, 15, 1, 0), stamp),
+          CpqdVhyXtfU: legacyEntry("kurumi_noa", new Date(2026, 10, 15, 13, 45), stamp),
+          "Fuz7OI0sD-A": legacyEntry("ginjo_saine", new Date(2026, 10, 15, 16, 0), stamp),
+          tOAgPp4r7Is: legacyEntry("kaga_nazuna", new Date(2026, 10, 15, 16, 20), stamp),
         }),
       )
       reload()
     }
 
     it("the four unverified entries are dropped by the first fresh response, which shows none of them live: window = today, storage emptied", async () => {
-      at(15, 23, 40)
+      at(16, 0, 40)
       seedIncidentEntries()
       mockStreams([], { fetched: false })
       const { result, rerender } = renderHook(() => useWeeklySchedule())
       await flush()
-      expect(result.current.weekStart).toEqual(new Date(2026, 10, 15)) // never held on their word while the response is still the cache
+      expect(result.current.weekStart).toEqual(new Date(2026, 10, 16)) // never held on their word while the response is still the cache
 
       mockStreams([], { fetched: true })
       rerender()
       await flush()
 
-      expect(result.current.weekStart).toEqual(new Date(2026, 10, 15))
+      expect(result.current.weekStart).toEqual(new Date(2026, 10, 16))
       expect(result.current.holdPreviousDay).toBe(false)
       expect(stored()).toEqual({})
     })
 
     it("an entry from before `verified` existed that IS live in the fresh response is verified and keeps holding its start day", async () => {
-      at(15, 23, 40)
-      window.localStorage.setItem(KEY, JSON.stringify({ marathon: legacyEntry("aizawa_ema", new Date(2026, 10, 12, 21, 0), new Date(2026, 10, 15, 23, 0)) }))
+      at(15, 0, 40)
+      window.localStorage.setItem(KEY, JSON.stringify({ marathon: legacyEntry("aizawa_ema", new Date(2026, 10, 14, 21, 0), new Date(2026, 10, 15, 0, 30)) }))
       reload()
-      mockStreams([dto("marathon", "aizawa_ema", new Date(2026, 10, 12, 21, 0))], { fetched: true })
+      mockStreams([dto("marathon", "aizawa_ema", new Date(2026, 10, 14, 21, 0))], { fetched: true })
       const { result } = renderHook(() => useWeeklySchedule())
       await flush()
 
-      expect(result.current.weekStart).toEqual(new Date(2026, 10, 12))
+      expect(result.current.weekStart).toEqual(new Date(2026, 10, 14))
       expect(stored().marathon.verified).toBe(true)
     })
 
-    it("a verified entry whose stream the backend can no longer confirm is still forgotten 24 h after it was last seen live", async () => {
+    it("a verified entry whose stream the backend can no longer confirm is forgotten 24 h after it went live", async () => {
       at(13, 0, 30)
       mockStreams([dto("orphan", "aizawa_ema", new Date(2026, 10, 12, 22, 0))])
       const { result } = renderHook(() => useWeeklySchedule())
@@ -182,32 +182,27 @@ describe.each(ZONES)("Schedule window vs stale / cached overnight state -- viewe
       expect(stored().orphan.verified).toBe(true)
       mockStreams([]) // dropped, never confirmed
 
-      at(13, 21, 59, 30)
+      at(13, 21, 58, 0)
       await tick()
       expect(result.current.weekStart).toEqual(new Date(2026, 10, 12))
 
-      at(14, 1, 0, 30)
+      at(13, 22, 0, 30)
       await tick()
-      expect(result.current.weekStart).toEqual(new Date(2026, 10, 14))
+      expect(result.current.weekStart).toEqual(new Date(2026, 10, 13))
       expect(stored()).toEqual({})
     })
   })
 
-  describe("a genuine multi-day stream keeps its original start day, and the window returns to today once it ends", () => {
+  describe("an overnight stream inside its 24 hours keeps its start day, and the window returns to today once it ends", () => {
     const marathon = () => dto("marathon", "aizawa_ema", new Date(2026, 10, 12, 21, 0))
 
-    it("held across every midnight and across reloads (cached first render included), released the moment the backend confirms the end", async () => {
+    it("held across reloads (cached first render included), released the moment the backend confirms the end", async () => {
       at(13, 0, 30)
       mockStreams([marathon()])
       const { result, unmount } = renderHook(() => useWeeklySchedule())
       await flush()
       expect(result.current.weekStart).toEqual(new Date(2026, 10, 12))
 
-      for (const day of [14, 15, 16]) {
-        at(day, 0, 29, 30) // still live in every fresh poll
-        await tick()
-        expect(result.current.weekStart).toEqual(new Date(2026, 10, 12))
-      }
       expect(stored().marathon.verified).toBe(true)
       unmount()
 
@@ -226,13 +221,13 @@ describe.each(ZONES)("Schedule window vs stale / cached overnight state -- viewe
       again.rerender()
       await flush()
 
-      expect(again.result.current.weekStart).toEqual(new Date(2026, 10, 16))
+      expect(again.result.current.weekStart).toEqual(new Date(2026, 10, 13))
       expect(again.result.current.holdPreviousDay).toBe(false)
       expect(stored()).toEqual({})
     })
 
     it("a verified entry holds while offline (no fresh response this session): only unverified ones are ignored", async () => {
-      at(16, 0, 30)
+      at(13, 0, 30)
       mockStreams([marathon()])
       const first = renderHook(() => useWeeklySchedule())
       await flush()

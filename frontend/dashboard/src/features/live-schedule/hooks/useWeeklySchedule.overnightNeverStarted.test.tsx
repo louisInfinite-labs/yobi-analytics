@@ -75,7 +75,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
   })
 
   it("Arya's case: a remembered stream that vanished from /live-streams releases the held date once a fresh response lists it in neverStarted", async () => {
-    at(17, 9, 0) // Tuesday morning
+    at(16, 7, 0) // Tuesday morning
     remember(ARYA, "arya_kuroha", aryaStart().getTime())
     reload()
     mockStreams([]) // Holodex dropped it: it is in neither streams nor recentlyEnded -- the pre-fix response
@@ -91,13 +91,13 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
     await flush()
     await tick()
 
-    expect(result.current.weekStart).toEqual(new Date(2026, 10, 17)) // today
+    expect(result.current.weekStart).toEqual(new Date(2026, 10, 16)) // today
     expect(result.current.holdPreviousDay).toBe(false)
     expect(stored()).toEqual({}) // the browser's own memory is cleaned up too
   })
 
   it("a cached first render (previous session's response) is no evidence: the hold stays until the first FRESH response carries the signal", async () => {
-    at(17, 9, 0)
+    at(16, 7, 0)
     remember(ARYA, "arya_kuroha", aryaStart().getTime())
     reload()
     mockStreams([], { neverStarted: [never(ARYA)], fetched: false }) // liveStreamsStore starts from the cached response
@@ -110,13 +110,13 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
     await flush()
     await tick()
 
-    expect(result.current.weekStart).toEqual(new Date(2026, 10, 17))
+    expect(result.current.weekStart).toEqual(new Date(2026, 10, 16))
     expect(result.current.holdPreviousDay).toBe(false)
     expect(stored()).toEqual({})
   })
 
   it("a genuine overnight stream that merely drops out of the response (an upstream gap) keeps holding: no signal, no release", async () => {
-    at(17, 9, 0)
+    at(16, 7, 0)
     remember("marathon", "aizawa_ema", marathonStart().getTime())
     reload()
     mockStreams([]) // gone from the list for a while, not confirmed ended, not listed in neverStarted
@@ -136,7 +136,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
   })
 
   it("releases only the confirmed stream: a genuine marathon remembered next to it keeps its own date", async () => {
-    at(17, 9, 0)
+    at(16, 7, 0)
     window.localStorage.setItem(
       KEY,
       JSON.stringify({
@@ -155,7 +155,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
   })
 
   it("a stream the response lists live WITH a start of its own is never released by a (stale) neverStarted entry: Holodex's start evidence wins", async () => {
-    at(17, 9, 0)
+    at(16, 7, 0)
     mockStreams([genuinelyLive(ARYA, "arya_kuroha", aryaStart())], { neverStarted: [never(ARYA)] })
     const { result } = renderHook(() => useWeeklySchedule())
     await flush()
@@ -166,7 +166,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
   })
 
   it("a stream released as never started that really starts hours late is live again and holds its date; its confirmed end then releases it", async () => {
-    at(17, 9, 0)
+    at(16, 7, 0)
     remember(ARYA, "arya_kuroha", aryaStart().getTime())
     reload()
     mockStreams([], { neverStarted: [never(ARYA)] })
@@ -175,7 +175,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
     await tick()
     expect(result.current.holdPreviousDay).toBe(false)
 
-    at(17, 20, 0) // it finally starts
+    at(16, 7, 20) // it finally starts
     mockStreams([genuinelyLive(ARYA, "arya_kuroha", aryaStart())]) // the signal is gone, Holodex lists it live with an actualStart
     rerender()
     await flush()
@@ -183,17 +183,17 @@ describe.each(ZONES)("Schedule hold vs a stream the backend confirmed never star
     expect(result.current.weekStart).toEqual(new Date(2026, 10, 15))
     expect(result.current.holdPreviousDay).toBe(true)
 
-    at(17, 22, 0)
+    at(16, 7, 40)
     mockStreams([], { recentlyEnded: [ended(ARYA)] })
     rerender()
     await flush()
     await tick()
-    expect(result.current.weekStart).toEqual(new Date(2026, 10, 17))
+    expect(result.current.weekStart).toEqual(new Date(2026, 10, 16))
     expect(result.current.holdPreviousDay).toBe(false)
   })
 
   it("without the field (an older backend, a read failure, nothing to release) behaviour is exactly as before", async () => {
-    at(17, 9, 0)
+    at(16, 7, 0)
     remember(ARYA, "arya_kuroha", aryaStart().getTime())
     reload()
     mockStreams([]) // no neverStarted at all

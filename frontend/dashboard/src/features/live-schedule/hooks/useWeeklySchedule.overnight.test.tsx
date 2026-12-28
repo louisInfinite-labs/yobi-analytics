@@ -8,8 +8,8 @@ import { resetAllSharedStateForTests } from "../../../shared/state/sharedState"
 vi.mock("../../../shared/api/hooks/useLiveStreams", () => ({ useLiveStreams: vi.fn() }))
 
 // The Schedule window starts on the viewer's LOCAL today -- except while an overnight stream (one that was live after the viewer's local midnight had
-// passed its start) is unresolved. It then starts on that stream's ORIGINAL local start date, for as long as it stays unresolved, across any number of
-// midnights. A stream is resolved ONLY when the backend lists it in `recentlyEnded` (its 5-minute lifecycle verified the end against YouTube); the
+// passed its start) is unresolved. It then starts on that stream's ORIGINAL local start date, for at most 24 hours from the moment it went live.
+// Before that limit a stream is resolved ONLY when the backend lists it in `recentlyEnded` (its 5-minute lifecycle verified the end against YouTube); the
 // archive lookup is a separate backend job and the Schedule never looks at it. Everything is decided in the viewer's own timezone, so each scenario runs
 // in several zones (the app tsconfig has no Node types: type the one global needed).
 const env = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env
@@ -221,148 +221,81 @@ describe.each(ZONES)("retention across several local midnights -- viewer timezon
   const started = () => dto("marathon", new Date(2026, 9, 15, 22, 0, 0))
   const at = (day: number, hour: number, minute: number, second = 0) => vi.setSystemTime(new Date(2026, 9, day, hour, minute, second))
 
-  it("Oct 16 00:30 live -> still live at Oct 17 00:30 (also after a reload) and Oct 18 00:30 -> Oct 18 02:00 backend confirms: starts Oct 15 until then, then Oct 18", async () => {
+  it("a stream still LIVE for days holds its start day for 24 hours only, also after a reload, then the window follows today", async () => {
     at(16, 0, 30)
     mockStreams([started()])
     const first = renderHook(() => useWeeklySchedule())
     await flush()
-    expect(first.result.current.weekStart).toEqual(new Date(2026, 9, 15)) // Oct 16 00:30, LIVE: the schedule starts Oct 15
+    expect(first.result.current.weekStart).toEqual(new Date(2026, 9, 15))
     expect(slotIds(first.result.current.days[0])).toEqual(["marathon"])
 
-    at(17, 0, 29, 30)
-    await tick() // Oct 17 00:30 -- the second midnight, the stream is still live
-    expect(first.result.current.weekStart).toEqual(new Date(2026, 9, 15)) // still Oct 15
-    expect(dayNumbers(first.result.current.days)).toEqual([15, 16, 17, 18, 19, 20, 21])
-    expect(first.result.current.days.findIndex((day) => day.isToday)).toBe(2)
+    at(16, 21, 58, 0)
+    await tick() // 23 h 59 min after it went live
+    expect(first.result.current.weekStart).toEqual(new Date(2026, 9, 15))
+
+    at(16, 22, 0, 30)
+    await tick() // past 24 hours
+    expect(first.result.current.holdPreviousDay).toBe(false)
+    expect(first.result.current.weekStart).toEqual(new Date(2026, 9, 16))
 
     first.unmount()
-    resetAllSharedStateForTests() // the tab is closed and reopened: only localStorage remembers it
+    resetAllSharedStateForTests() // the tab is closed and reopened
+    at(25, 0, 30)
     const second = renderHook(() => useWeeklySchedule())
     await flush()
-    expect(second.result.current.weekStart).toEqual(new Date(2026, 9, 15))
-
-    at(18, 0, 29, 30)
-    await tick() // Oct 18 00:30 -- the third midnight, still live
-    expect(second.result.current.weekStart).toEqual(new Date(2026, 9, 15))
-    expect(dayNumbers(second.result.current.days)).toEqual([15, 16, 17, 18, 19, 20, 21])
-    expect(second.result.current.days.findIndex((day) => day.isToday)).toBe(3)
-
-    mockStreams([], [ended("marathon", { status: "pending", attempts: 0 })]) // the backend polling confirms it ended -- no archive needed
-    at(18, 1, 59, 30)
-    await tick() // Oct 18 02:00
-    expect(second.result.current.holdPreviousDay).toBe(false)
-    expect(second.result.current.weekStart).toEqual(new Date(2026, 9, 18))
-    expect(dayNumbers(second.result.current.days)).toEqual([18, 19, 20, 21, 22, 23, 24])
+    expect(second.result.current.weekStart).toEqual(new Date(2026, 9, 25))
+    expect(dayNumbers(second.result.current.days)).toEqual([25, 26, 27, 28, 29, 30, 31])
     expect(second.result.current.days.findIndex((day) => day.isToday)).toBe(0)
   })
 
-  it("a stream still LIVE for days keeps its original start date across every midnight", async () => {
+  it("a dropped, unconfirmed stream is released 24 hours after it went live", async () => {
     at(16, 0, 30)
     mockStreams([started()])
-    const { result } = renderHook(() => useWeeklySchedule())
-    await flush()
-
-    for (const day of [17, 18, 19]) {
-      at(day, 0, 29, 30)
-      await tick()
-      expect(result.current.weekStart).toEqual(new Date(2026, 9, 15))
-      expect(slotIds(result.current.days[0])).toEqual(["marathon"])
-    }
-    expect(result.current.days.findIndex((day) => day.isToday)).toBe(4) // Oct 19
-    expect(result.current.days).toHaveLength(7)
-  })
-
-  it("the date follows the EARLIEST unresolved stream and moves forward only as the backend confirms each one", async () => {
-    at(17, 0, 30)
-    const oct15 = dto("oct15", new Date(2026, 9, 15, 22, 0, 0)) // Ema
-    const oct16 = dto("oct16", new Date(2026, 9, 16, 23, 0, 0), "live", OTHER_CREATOR_ID) // Pekora
-    mockStreams([oct15, oct16])
-    const { result, rerender } = renderHook(() => useWeeklySchedule())
-    await flush()
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 15))
-
-    mockStreams([], [ended("oct16")]) // the LATER stream is confirmed first: the earlier one (dropped, unconfirmed) still holds Oct 15
-    rerender()
-    await flush()
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 15))
-
-    mockStreams([oct15], [ended("oct16")]) // ...and while it is still LIVE it holds Oct 15 the same
-    rerender()
-    await flush()
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 15))
-
-    mockStreams([], [ended("oct16"), ended("oct15")])
-    rerender()
-    await flush()
-    expect(result.current.holdPreviousDay).toBe(false)
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 17))
-  })
-
-  it("the earlier stream is confirmed first: the date advances to the next unresolved stream's own day, not straight to today", async () => {
-    at(17, 0, 30)
-    mockStreams([dto("oct15", new Date(2026, 9, 15, 22, 0, 0)), dto("oct16", new Date(2026, 9, 16, 23, 0, 0), "live", OTHER_CREATOR_ID)])
-    const { result, rerender } = renderHook(() => useWeeklySchedule())
-    await flush()
-
-    mockStreams([], [ended("oct15")])
-    rerender()
-    await flush()
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 16))
-    expect(result.current.days.findIndex((day) => day.isToday)).toBe(1)
-
-    mockStreams([], [ended("oct15"), ended("oct16")])
-    rerender()
-    await flush()
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 17))
-  })
-
-  it("an unresolved stream from ten days ago still starts the window on ITS day: exactly seven days from Oct 15, today no longer shown, nothing shifted forward", async () => {
-    at(25, 0, 30) // Sun Oct 25 -- the stream started Thu Oct 15 and is still live
-    mockStreams([started()])
-    const { result } = renderHook(() => useWeeklySchedule())
-    await flush()
-
-    expect(result.current.holdPreviousDay).toBe(true)
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 15))
-    expect(dayNumbers(result.current.days)).toEqual([15, 16, 17, 18, 19, 20, 21])
-    expect(result.current.days.some((day) => day.isToday)).toBe(false)
-    expect(slotIds(result.current.days[0])).toEqual(["marathon"])
-  })
-
-  it("a remembered stream the backend can no longer confirm (GET /live-streams lists an end for 24 h) is forgotten 24 h after it was last seen live, not held forever", async () => {
-    at(16, 0, 30)
-    mockStreams([started()]) // seen live at Oct 16 00:30
     const { result } = renderHook(() => useWeeklySchedule())
     await flush()
     mockStreams([]) // dropped and never confirmed
 
-    at(16, 21, 59, 30) // 21.5 hours after it was last seen: still inside the window in which a confirmation could still be listed
+    at(16, 21, 58, 0)
     await tick()
-    expect(result.current.holdPreviousDay).toBe(true)
     expect(result.current.weekStart).toEqual(new Date(2026, 9, 15))
 
-    at(17, 0, 59, 30) // 24.5 hours after: no confirmation can be listed any more
+    at(16, 22, 0, 30)
     await tick()
     expect(result.current.holdPreviousDay).toBe(false)
-    expect(result.current.weekStart).toEqual(new Date(2026, 9, 17))
+    expect(result.current.weekStart).toEqual(new Date(2026, 9, 16))
   })
 
-  it("the 24 h window runs from the last time the stream was SEEN LIVE: a stream that kept running for days is not forgotten the moment it drops out", async () => {
-    at(16, 0, 30)
-    mockStreams([started()])
-    const { result } = renderHook(() => useWeeklySchedule())
+  it("two streams from yesterday: confirming one keeps the day until the other is confirmed too", async () => {
+    at(16, 20, 0)
+    mockStreams([dto("first", new Date(2026, 9, 15, 22, 0, 0)), dto("second", new Date(2026, 9, 15, 23, 0, 0), "live", OTHER_CREATOR_ID)])
+    const { result, rerender } = renderHook(() => useWeeklySchedule())
     await flush()
-    for (const day of [17, 18, 19]) {
-      at(day, 0, 29, 30) // still live on every midnight, so last-seen keeps moving
-      await tick()
-    }
 
-    mockStreams([]) // it finally drops out on Oct 19, four days after its start
-    at(19, 1, 59, 30)
-    await tick()
-
-    expect(result.current.holdPreviousDay).toBe(true)
+    mockStreams([], [ended("first")])
+    rerender()
+    await flush()
     expect(result.current.weekStart).toEqual(new Date(2026, 9, 15))
+
+    mockStreams([], [ended("first"), ended("second")])
+    rerender()
+    await flush()
+    expect(result.current.weekStart).toEqual(new Date(2026, 9, 16))
+  })
+
+  it("a stream past 24 hours does not pin the window while a newer one from yesterday still holds it; confirming that one returns to today", async () => {
+    at(17, 0, 30)
+    const old = dto("old", new Date(2026, 9, 15, 22, 0, 0)) // Ema, 26.5 hours
+    const recent = dto("recent", new Date(2026, 9, 16, 23, 0, 0), "live", OTHER_CREATOR_ID) // Pekora
+    mockStreams([old, recent])
+    const { result, rerender } = renderHook(() => useWeeklySchedule())
+    await flush()
+    expect(result.current.weekStart).toEqual(new Date(2026, 9, 16))
+    expect(result.current.days.findIndex((day) => day.isToday)).toBe(1)
+
+    mockStreams([old], [ended("recent")])
+    rerender()
+    await flush()
+    expect(result.current.weekStart).toEqual(new Date(2026, 9, 17))
   })
 })
 
@@ -419,7 +352,7 @@ describe("overnight is decided in the viewer's own timezone, never a fixed one",
     expect(slotIds(result.current.days[0])).toEqual(["spring-night"])
   })
 
-  it("a hold carried across a DST change keeps its original local day (Los Angeles: stream from Sat 10-31 evening, held past the Nov 1 fall-back)", async () => {
+  it("the 24 hours are elapsed time across a DST change (Los Angeles: stream from Sat 10-31 evening, Nov 1 fall-back)", async () => {
     env.TZ = "America/Los_Angeles"
     vi.setSystemTime(new Date(2026, 10, 1, 0, 30, 0)) // Sun 11-01 00:30 PDT
     mockStreams([dto("sat-night", new Date(2026, 9, 31, 22, 0, 0))])
@@ -427,14 +360,14 @@ describe("overnight is decided in the viewer's own timezone, never a fixed one",
     await flush()
     expect(result.current.weekStart).toEqual(new Date(2026, 9, 31))
 
-    vi.setSystemTime(new Date(2026, 10, 1, 23, 20, 0)) // Sun 11-01 23:20 PST (after the 25-hour Sunday): still live
+    vi.setSystemTime(new Date(2026, 10, 1, 20, 30, 0)) // 23.5 elapsed hours (the wall clock says 22.5)
     await tick()
-    mockStreams([]) // dropped from the live list shortly before midnight; not confirmed ended
-    vi.setSystemTime(new Date(2026, 10, 2, 0, 29, 30)) // Mon 11-02 00:29:30 PST, an hour later
-    await tick()
-
     expect(result.current.weekStart).toEqual(new Date(2026, 9, 31))
     expect(dayNumbers(result.current.days)).toEqual([31, 1, 2, 3, 4, 5, 6])
-    expect(result.current.days.findIndex((day) => day.isToday)).toBe(2)
+
+    vi.setSystemTime(new Date(2026, 10, 1, 21, 30, 0)) // 24.5 elapsed hours
+    await tick()
+    expect(result.current.holdPreviousDay).toBe(false)
+    expect(result.current.weekStart).toEqual(new Date(2026, 10, 1))
   })
 })

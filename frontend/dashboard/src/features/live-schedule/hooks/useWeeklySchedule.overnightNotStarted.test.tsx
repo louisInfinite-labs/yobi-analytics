@@ -70,7 +70,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend now lists as not sta
   })
 
   it("holds Sunday while the backend still lists both streams live, then releases to today once it lists them as waiting rooms", async () => {
-    at(16, 17, 0) // Monday
+    at(16, 7, 0) // Monday
     mockStreams([falseLive("2Qm0bOp7sks", "arya_kuroha", aryaStart()), falseLive("2tOFQ_vG7s4", "narin_mikure", narinStart())])
     const { result, rerender } = renderHook(() => useWeeklySchedule())
     await flush()
@@ -90,7 +90,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend now lists as not sta
   })
 
   it("a browser that already remembered the false LIVE (stored entry, fresh page load) releases it from the first fresh response", async () => {
-    at(16, 17, 0)
+    at(16, 7, 0)
     window.localStorage.setItem(KEY, JSON.stringify({ "2Qm0bOp7sks": { creatorId: "arya_kuroha", startMs: aryaStart().getTime(), lastSeenMs: Date.now() - 600_000, verified: true } }))
     reload()
     mockStreams([waitingRoom("2Qm0bOp7sks", "arya_kuroha", aryaStart())], { fetched: false }) // the cached first render
@@ -109,7 +109,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend now lists as not sta
   })
 
   it("a stream that really starts hours late is live again and holds its date; its confirmed end then releases it", async () => {
-    at(16, 17, 0)
+    at(16, 7, 0)
     window.localStorage.setItem(KEY, JSON.stringify({ "2Qm0bOp7sks": { creatorId: "arya_kuroha", startMs: aryaStart().getTime(), lastSeenMs: Date.now() - 600_000, verified: true } }))
     reload()
     mockStreams([waitingRoom("2Qm0bOp7sks", "arya_kuroha", aryaStart())])
@@ -118,15 +118,15 @@ describe.each(ZONES)("Schedule hold vs a stream the backend now lists as not sta
     await tick()
     expect(result.current.holdPreviousDay).toBe(false)
 
-    at(16, 20, 0) // it finally starts
-    mockStreams([{ ...genuinelyLive("2Qm0bOp7sks", "arya_kuroha", aryaStart()), scheduledStart: aryaStart().toISOString(), actualStart: new Date(2026, 10, 16, 20, 0).toISOString() }])
+    at(16, 7, 20) // it finally starts
+    mockStreams([{ ...genuinelyLive("2Qm0bOp7sks", "arya_kuroha", aryaStart()), scheduledStart: aryaStart().toISOString(), actualStart: new Date(2026, 10, 16, 7, 10).toISOString() }])
     rerender()
     await flush()
     await tick()
     expect(result.current.weekStart).toEqual(new Date(2026, 10, 15))
     expect(result.current.holdPreviousDay).toBe(true)
 
-    at(16, 22, 0)
+    at(16, 7, 40)
     mockStreams([], { recentlyEnded: [ended("2Qm0bOp7sks")] })
     rerender()
     await flush()
@@ -147,7 +147,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend now lists as not sta
   })
 
   it("an 'upcoming' listing that carries an actualStart (the stream did begin) never releases a remembered stream", async () => {
-    at(16, 17, 0)
+    at(16, 7, 0)
     window.localStorage.setItem(KEY, JSON.stringify({ marathon: { creatorId: "aizawa_ema", startMs: aryaStart().getTime(), lastSeenMs: Date.now() - 600_000, verified: true } }))
     reload()
     mockStreams([{ ...waitingRoom("marathon", "aizawa_ema", aryaStart()), actualStart: aryaStart().toISOString() }])
@@ -160,7 +160,7 @@ describe.each(ZONES)("Schedule hold vs a stream the backend now lists as not sta
   })
 
   it("a stream that merely drops out of the response is still held until the backend confirms its end (unchanged)", async () => {
-    at(16, 17, 0)
+    at(16, 7, 0)
     mockStreams([genuinelyLive("running", "aizawa_ema", aryaStart())])
     const { result, rerender } = renderHook(() => useWeeklySchedule())
     await flush()
