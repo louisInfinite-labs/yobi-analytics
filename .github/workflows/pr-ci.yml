@@ -38,6 +38,8 @@ jobs:
           echo "$files" | grep -qE '^(src|terraform|tests|scripts)/|^requirements\.txt$|^pytest\.ini$|^\.github/workflows/pr-ci\.yml$' && backend=true
           # tests/api/test_on_this_day_contract.py reads this app file: a change to it must run the backend tests too.
           echo "$files" | grep -qE '^frontend/dashboard/src/features/home-room/data/onThisDay\.ts$' && backend=true
+          # Other files outside those folders that backend tests read.
+          echo "$files" | grep -qE '^(docs/f37-stage-a-readonly-function\.md|docs/creator-milestones-bulk-api\.md|frontend/dashboard/src/entities/creator/data/generated/creatorMaster\.json)$' && backend=true
           echo "$files" | grep -qE '^frontend/dashboard/|^\.github/workflows/pr-ci\.yml$' && frontend=true
           echo "backend=$backend" >> "$GITHUB_OUTPUT"
           echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
@@ -181,6 +183,7 @@ jobs:
           tests/collection/test_premiere_announcements.py
           tests/notifications/test_premiere_reminder.py
           tests/scripts/deploy/test_package_security.py
+          tests/scripts/deploy/test_package_lambda.py
           tests/api/test_videos_on_this_day_api.py
           tests/api/test_on_this_day_public_access.py
           tests/api/test_on_this_day_contract.py
@@ -199,6 +202,11 @@ jobs:
           tests/tracking/test_tracking_manifest_patch.py
           tests/stores/test_dynamodb_store.py
           tests/collection/test_history_worker_manifest_patch.py
+          tests/collection/test_main_manifest_patch.py
+          tests/scripts/backfill/test_backfill_manifest_titles.py
+          tests/collection/test_execution_lock.py
+          tests/test_execution_lock_pipeline.py
+          tests/test_terraform_execution_lock_structure.py
           tests/api/test_provisional_new_video_visibility.py
           tests/collection/test_history_worker_store_binding.py
           tests/stores/test_dynamodb_video_guarded_put.py

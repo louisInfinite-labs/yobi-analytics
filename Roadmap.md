@@ -681,18 +681,14 @@ This does not make video/snapshot data durable — `/tmp` is wiped on cold start
 
 AWS Lambda enforces two independent size caps regardless of upload method (docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html): 50 MB zipped for a direct `update-function-code --zip-file` upload, and 250 MB unzipped total — the second one is not bypassed by uploading via S3 instead. Adding `pyarrow` (~140 MB unzipped, needed for `history_store.py`'s Parquet output) pushed the shared deployment package to 304 MB unzipped, over the 250 MB cap by itself.
 
-`scripts/package_lambda.py` now strips `googleapiclient/discovery_cache/documents/` before zipping — `youtube_client.py` calls `build(..., cache_discovery=False)`, so none of those ~600 bundled per-Google-API discovery JSON files (one for every API, not just YouTube) are ever read; removing them is zero-risk and brings the package to ~204 MB unzipped / ~72 MB zipped. The script now prints both sizes and fails the build if the unzipped total is ever over 250 MB again.
+`scripts/deploy/package_lambda.py` now strips `googleapiclient/discovery_cache/documents/` before zipping — `youtube_client.py` calls `build(..., cache_discovery=False)`, so none of those ~600 bundled per-Google-API discovery JSON files (one for every API, not just YouTube) are ever read; removing them is zero-risk and brings the package to ~204 MB unzipped / ~72 MB zipped. The script now prints both sizes and fails the build if the unzipped total is ever over 250 MB again.
 
-72 MB zipped is still over the 50 MB direct-upload limit, so deploying `collector`, `history_worker`, or `ranking_reducer` requires the S3-based path instead of `--zip-file`:
+72 MB zipped is still over the 50 MB direct-upload limit, so a package of this size cannot be uploaded with `--zip-file`.
 
-```bash
-aws s3 cp build/lambda_deployment.zip s3://<artifact-bucket>/lambda_deployment.zip
-aws lambda update-function-code --function-name yobi-analytics-collector --s3-bucket <artifact-bucket> --s3-key lambda_deployment.zip
-aws lambda update-function-code --function-name yobi-analytics-history-worker --s3-bucket <artifact-bucket> --s3-key lambda_deployment.zip
-aws lambda update-function-code --function-name yobi-analytics-ranking-reducer --s3-bucket <artifact-bucket> --s3-key lambda_deployment.zip
-```
+> **WARNING: do not deploy a `build/lambda_deployment.zip` built before F37.** It can erase stored `actualStartAt` values, and an old one can also ship a certificate
+> bundle with a distrusted root. Do not deploy a fresh build of current `develop` either: live functions are mixed builds. The upload commands that used to be here have been removed. Read [F37 Production deployment safety](docs/f37-production-deployment-safety.md) before any deployment.
 
-`terraform/lambda_artifacts.tf` now defines `aws_s3_bucket.lambda_artifacts` (`yobi-analytics-lambda-artifacts-${data.aws_caller_identity.current.account_id}`), managing the bucket itself; `<artifact-bucket>` above stays a placeholder because this codebase does not establish that `terraform apply` has actually run or that the bucket exists live in AWS. Deployment scripts upload the ZIP objects and update the Lambda function code outside Terraform, same as the rest of this project's deploy flow.
+`terraform/lambda_artifacts.tf` now defines `aws_s3_bucket.lambda_artifacts` (`yobi-analytics-lambda-artifacts-${data.aws_caller_identity.current.account_id}`), managing the bucket itself. Deployment scripts upload the ZIP objects and update the Lambda function code outside Terraform, same as the rest of this project's deploy flow.
 
 #### Definition of Done
 
